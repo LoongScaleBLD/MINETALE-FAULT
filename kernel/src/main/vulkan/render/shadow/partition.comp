@@ -1,0 +1,74 @@
+#version 450
+layout(push_constant) uniform Parameters { ivec2 uShadowGrid; };
+#define DT_BUILD_RAY_BOUNDS
+#include "../data/shadow_bounds.glsl"
+#include "../dtaa/coverage.glsl"
+
+layout(local_size_x=64) in;
+shared uint refs[DENSE_LIMIT], masks[DENSE_LIMIT];
+shared uint space, region;
+
+// 格内再划分 4×4。将四个侧平面扩到纹素及轮廓外沿，再按半个小格的支撑宽度保留候选
+uint candidates(Volume vol, int axis, vec3 center) {
+    vec3 n = vol.cap * INTERIOR_SUPPORT;
+    mat3x4 sides = transpose(mat4x3(n+vol.u,n-vol.u,n+vol.v,n-vol.v));
+    vec4 dx = sides[(axis+1)%3]*(2.0/uShadowGrid.x);
+    vec4 dy = sides[(axis+2)%3]*(2.0/uShadowGrid.x);
+    vec4 width = abs(dx)+abs(dy);
+    vec4 error = abs(sides[0])+abs(sides[1])+abs(sides[2])+dot(abs(n),vec3(1));
+    vec4 d = sides*center + width*(0.501/4.0) + error*4e-6;
+    uint mask = 65535u;
+    for (int i=0; i<4; ++i) {
+        if (d[i] < 0.5*width[i]) mask &= halfMask(vec3(dx[i],dy[i],d[i]));
+    }
+    return mask;
+}
+
+void main() {
+    if (volumeOverflow()) return;
+    uint jobs = min(dispatch2.y,MAX_PROJECTIONS-min(dispatch2.x,MAX_PROJECTIONS));
+    uint lane = gl_LocalInvocationIndex;
+    for (uint job=gl_WorkGroupID.x; job<jobs; job+=gl_NumWorkGroups.x) {
+        uvec2 task = projections[MAX_PROJECTIONS-1u-job];
+        int slot = int(task.x);
+        uint n = task.y;
+        uint cursor = entries[cellCursorIndex(slot)];
+        uint begin = (cursor & CURSOR_MASK) - n;
+        int row = slot/uShadowGrid.x, layer = row/uShadowGrid.x;
+        int axis = (layer/2)%3;
+        vec3 center;
+        center[axis] = (layer & 1) == 0 ? 1.0 : -1.0;
+        center[(axis+1)%3] = (float(slot%uShadowGrid.x)+0.5)*(2.0/uShadowGrid.x)-1.0;
+        center[(axis+2)%3] = (float(row%uShadowGrid.x)+0.5)*(2.0/uShadowGrid.x)-1.0;
+        if (lane == 0u) space = 16u;
+        for (uint i=lane; i<n; i+=64u) {
+            uint ref = entries[volumeReferenceIndex(begin+i)];
+            refs[i] = ref;
+            masks[i] = candidates(loadVolume(ref & VOLUME_MASK),axis,center);
+        }
+        barrier();
+
+        uint bit = 1u << (lane & 15u);
+        uint hits = 0u, offset = 0u;
+        if (lane < 16u) {
+            for (uint i=0u; i<n; ++i) if ((masks[i] & bit) != 0u) ++hits;
+            offset = atomicAdd(space,hits);
+        }
+        barrier();
+        // 16 个子格平均至少剔除四分之一候选，且引用池有空间时才发布细分表
+        uint limit = uint(volumeReferenceCapacity());
+        if (lane == 0u) {
+            region = space < 16u + 12u*n ? atomicAdd(entries[referenceAllocatorIndex()],space) : limit;
+        }
+        barrier();
+        if (region + space <= limit && lane < 16u) {
+            uint dst = region + offset;
+            entries[volumeReferenceIndex(region + lane)] = offset | (hits << 16);
+            for (uint i=0u; i<n; ++i) {
+                if ((masks[i] & bit) != 0u) entries[volumeReferenceIndex(dst++)] = refs[i];
+            }
+            if (lane == 0u) entries[cellCursorIndex(slot)] = region | (SUBDIVIDED << 25);
+        }
+        barrier();
+    }
+}

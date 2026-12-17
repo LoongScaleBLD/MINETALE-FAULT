@@ -1,0 +1,83 @@
+{
+  "parent": "minecraft:item/generated",
+  "display": {
+    "firstperson_lefthand": {
+      "rotation": [
+        0,
+        -90,
+        25
+      ],
+      "scale": [
+        0.476,
+        0.476,
+        0.476
+      ],
+      "translation": [
+        1.13,
+        3.2,
+        1.13
+      ]
+    },
+    "firstperson_righthand": {
+      "rotation": [
+        0,
+        -90,
+        25
+      ],
+      "scale": [
+        0.476,
+        0.476,
+        0.476
+      ],
+      "translation": [
+        1.13,
+        3.2,
+        1.13
+      ]
+    },
+    "gui": {
+      "scale": [
+        0.7,
+        0.7,
+        0.7
+      ]
+    },
+    "thirdperson_lefthand": {
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.385,
+        0.385,
+        0.385
+      ],
+      "translation": [
+        0,
+        3,
+        1
+      ]
+    },
+    "thirdperson_righthand": {
+      "rotation": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.385,
+        0.385,
+        0.385
+      ],
+      "translation": [
+        0,
+        3,
+        1
+      ]
+    }
+  },
+  "textures": {
+    "layer0": "minetale:item/soul"
+  }
+}

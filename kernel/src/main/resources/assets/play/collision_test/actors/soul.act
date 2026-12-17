@@ -1,0 +1,43 @@
+actor {
+    boolean forward
+    boolean back
+    boolean left
+    boolean right
+    double dx
+    double dy
+    vec3 direction
+    vec3 offset
+
+    onStart {
+        setModel("SOUL")
+        setPosition(vec3(0.0, -0.65, 0.0))
+    }
+
+    onKeyPressed("move_forward") { forward = true }
+    onKeyReleased("move_forward") { forward = false }
+    onKeyPressed("move_back") { back = true }
+    onKeyReleased("move_back") { back = false }
+    onKeyPressed("move_left") { left = true }
+    onKeyReleased("move_left") { left = false }
+    onKeyPressed("move_right") { right = true }
+    onKeyReleased("move_right") { right = false }
+
+    onStep {
+        dx = 0.0
+        dy = 0.0
+        if (forward) { dy = dy + 1.0 }
+        if (back) { dy = dy - 1.0 }
+        if (left) { dx = dx - 1.0 }
+        if (right) { dx = dx + 1.0 }
+
+        pushOffset = vec3(0.0, 0.0, 0.0)
+        if (dx != 0.0 || dy != 0.0) {
+            direction = normalize(vec3(dx, dy, 0.0))
+            offset = vec3(x(direction) * 0.055, y(direction) * 0.055, 0.0)
+            move(offset)
+            if (isColliding("push")) {
+                pushOffset = offset
+            }
+        }
+    }
+}

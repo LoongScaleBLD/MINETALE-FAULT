@@ -1,10 +1,28 @@
 pluginManagement {
     repositories {
         gradlePluginPortal()
-        maven { url = 'https://maven.neoforged.net/releases' }
+    }
+    plugins {
+        id 'net.neoforged.moddev' version '2.0.148'
     }
 }
 
 plugins {
     id 'org.gradle.toolchains.foojay-resolver-convention' version '1.0.0'
 }
+
+rootProject.name = 'minetale-fault'
+include 'kernel'
+include 'annotation-processor'
+
+file('implementations').listFiles().findAll { it.directory }.sort { it.name }.each { platform ->
+    platform.listFiles().findAll { it.directory }.sort { it.name }.each { implementation ->
+        if (new File(implementation, 'build.gradle').isFile() ||
+                new File(implementation, 'build.gradle.kts').isFile()) {
+            def projectName = "${platform.name}-${implementation.name}"
+            include projectName
+            project(":${projectName}").projectDir = implementation
+        }
+    }
+}
+include 'gl-image-import'

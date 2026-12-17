@@ -1,0 +1,11 @@
+// Resolve the metadata beside this script, independent of the consuming build.
+def metadataFile = layout.projectDirectory.file(
+        new File(buildscript.sourceFile.parentFile, 'mod.properties').absolutePath)
+def metadata = new Properties()
+metadata.load(new StringReader(providers.fileContents(metadataFile).asText.get()))
+
+ext.modMetadata = metadata.collectEntries { key, value -> [(key.toString()): value.toString()] }
+modMetadata.each { key, value -> extensions.extraProperties.set(key, value) }
+
+group = mod_group_id
+version = mod_version

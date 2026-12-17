@@ -1,0 +1,3 @@
+cn.jehorstudio.minetale.processor.EventContractProcessor
+cn.jehorstudio.minetale.processor.SubscriptionProcessor
+cn.jehorstudio.minetale.processor.CrossSideProcessor

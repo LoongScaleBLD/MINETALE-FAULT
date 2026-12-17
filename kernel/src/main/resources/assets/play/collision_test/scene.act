@@ -1,0 +1,13 @@
+scene {
+    vec3 pushOffset
+
+    onStart {
+        setPerspective(true)
+        setFov(44.0)
+        setCameraPosition(vec3(0.0, -1.9, 3.3))
+        cameraLookAt(vec3(0.0, 0.0, 0.0))
+        spawn("soul")
+        spawn("target")
+        spawn("push")
+    }
+}

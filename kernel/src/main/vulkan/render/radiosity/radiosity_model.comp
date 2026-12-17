@@ -1,0 +1,78 @@
+#version 450
+#include "radiosity_patch.glsl"
+#include "../../lib/aabb.glsl"
+#include "../data/model.glsl"
+#include "../../lib/box_geometry.glsl"
+#include "../../lib/surface.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 8) uniform sampler2D uAtlas;
+layout(set = 0, binding = 10) uniform sampler2D uPBRAtlas;
+shared vec3 lower[64], upper[64];
+shared vec4 centers[64], normals[64], diffuse[64], emitted[64];
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int side = int(gl_WorkGroupID.y);
+    for (int modelIndex = int(gl_WorkGroupID.x); modelIndex < getModelCount(); modelIndex += int(gl_NumWorkGroups.x)) {
+        Model model = models[modelIndex];
+        // 注入细节权重只需要模型尺寸，复用第一个面片的三个空闲分量。
+        if (side == 0) {
+            AABB bounds = emptyAABB();
+            for (int i = lane; i < model.geometry.y; i += 64) {
+                Box box = boxes[model.geometry.x + i];
+                vec3 h = box.halfSize.xyz;
+                bounds = mergeAABB(bounds, transformAABB(AABB(-h,h), box.transform));
+            }
+            lower[lane] = bounds.lower;
+            upper[lane] = bounds.upper;
+        }
+        vec4 center = vec4(0), normal = vec4(0), color = vec4(0), emission = vec4(0);
+        for (int faceIndex = lane; faceIndex < model.geometry.y * 6; faceIndex += 64) {
+            int face = faceIndex % 6;
+            Box box = boxes[model.geometry.x + faceIndex/6];
+            if (!faceVisible(box, face)) continue;
+            vec3 n = boxFaceNormal(box, face, mat3(box.transform));
+            vec3 a = abs(n);
+            int axis = a.x >= max(a.y,a.z) ? 0 : (a.y >= a.z ? 1 : 2);
+            if (side != 2*axis + int(n[axis] < 0.0)) continue;
+            vec2 uv = boxFaceUV(box.uv[face], vec2(0.5));
+            vec2 span = abs(box.uv[face].zw - box.uv[face].xy) * vec2(model.atlas.zw);
+            float lod = log2(max(1.0, min(span.x, span.y)));
+            vec4 texel = sampleAtlas(uAtlas, model.atlas, uv, lod);
+            if (!surfaceVisible(texel)) continue;
+            Surface surface = resolveSurface(texel, vec4(0), vec4(0), uPBRAtlas, model.atlas, uv, lod);
+            float area = 4.0 * length(n) * texel.a;
+            center += area * vec4((box.transform * vec4(boxFaceCenter(box, face),1)).xyz, 1);
+            normal.xyz += 4.0 * texel.a * n;
+            color.rgb += area * 0.96 * surface.basecolor * (1.0-surface.metallic);
+            emission.rgb += area * surfaceEmission(surface);
+        }
+        centers[lane]=center; normals[lane]=normal; diffuse[lane]=color; emitted[lane]=emission;
+        barrier();
+        for (int stride=32; stride>0; stride/=2) {
+            if (lane < stride) {
+                if (side == 0) {
+                    lower[lane] = min(lower[lane], lower[lane+stride]);
+                    upper[lane] = max(upper[lane], upper[lane+stride]);
+                }
+                centers[lane]+=centers[lane+stride]; normals[lane]+=normals[lane+stride];
+                diffuse[lane]+=diffuse[lane+stride]; emitted[lane]+=emitted[lane+stride];
+            }
+            barrier();
+        }
+        if (lane == 0) {
+            float invArea = centers[0].w > 0.0 ? 1.0 / centers[0].w : 0.0;
+            ModelPatch patchData = ModelPatch(centers[0] * invArea, normals[0],
+                                              diffuse[0] * invArea, emitted[0] * invArea);
+            if (side == 0) {
+                vec3 size = upper[0] - lower[0];
+                patchData.areaVector.w = size.x;
+                patchData.diffuse.w = size.y;
+                patchData.emission.w = size.z;
+            }
+            patches[6*modelIndex + side] = patchData;
+        }
+        barrier();
+    }
+}

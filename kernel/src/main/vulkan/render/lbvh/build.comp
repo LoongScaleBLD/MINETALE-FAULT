@@ -1,0 +1,432 @@
+#version 450
+layout(push_constant) uniform Parameters { int count; int stage; int offset; int span; };
+#define DT_BUILD_BVH
+
+#include "../../render/data/bvh.glsl"
+
+#include "../../lib/aabb.glsl"
+// === Morton 编码 ===
+#ifndef DT_MORTON_GLSL
+#define DT_MORTON_GLSL
+
+// 将10位整数的各个Bit间隔排列
+uint expandBits(uint value) {
+
+    value = (value | (value << 16u))
+    & 0x030000FFu;
+
+    value = (value | (value << 8u))
+    & 0x0300F00Fu;
+
+    value = (value | (value << 4u))
+    & 0x030C30C3u;
+
+    value = (value | (value << 2u))
+    & 0x09249249u;
+
+    return value;
+}
+
+// 30位Morton Code
+uint mortonCode(vec3 position) {
+
+    uvec3 p = uvec3(
+    clamp(position * 1024.0, 0.0, 1023.0)
+    );
+
+    return (expandBits(p.x) << 2u)
+    | (expandBits(p.y) << 1u)
+    |  expandBits(p.z);
+}
+
+#endif
+
+layout(local_size_x = 128) in;
+
+// stage 0 在一个组内完成全流程；大树分阶段派发，阶段间由 PlanCompiler 同步
+
+const int GROUP_SIZE = 128;
+shared uvec2 sharedKeys[512];
+shared vec3 sharedLower[GROUP_SIZE], sharedUpper[GROUP_SIZE];
+
+// 大树前 2N 个键交替归并。余下空间先存每组中心范围，再存每 8 和 128 个有序叶的范围。
+layout(std430,set = 1, binding = 25) coherent buffer Workspace { uvec2 scratch[]; };
+
+void syncGroup() {
+
+    groupMemoryBarrier();
+    barrier();
+}
+
+int nextPowerOfTwo(int n) {
+
+    int result = 1;
+
+    while (result < n) {
+        result <<= 1;
+    }
+
+    return result;
+}
+
+AABB nodeBounds(int index) {
+
+    return AABB(
+        bvhNodes[index].lower.xyz,
+        bvhNodes[index].upper.xyz
+    );
+}
+
+void writeNode(
+    int index,
+    AABB bounds,
+    ivec4 links
+) {
+
+    bvhNodes[index] = BVHNode(
+        bounds.lower, -1,
+        vec4(bounds.upper, 0.0),
+        links
+    );
+}
+
+int summaryBase() {
+    return stage == 0 ? 0 : 2 * count;
+}
+
+void saveBounds(int slot, AABB box, uint flag) {
+    int k = summaryBase() + 4 * slot;
+    scratch[k] = floatBitsToUint(box.lower.xy);
+    scratch[k+1] = uvec2(floatBitsToUint(box.lower.z), flag);
+    scratch[k+2] = floatBitsToUint(box.upper.xy);
+    scratch[k+3] = uvec2(floatBitsToUint(box.upper.z), 0u);
+}
+
+AABB loadBounds(int slot) {
+    int k = summaryBase() + 4 * slot;
+    return AABB(uintBitsToFloat(uvec3(scratch[k], scratch[k+1].x)),
+                uintBitsToFloat(uvec3(scratch[k+2], scratch[k+3].x)));
+}
+
+vec3 prepareLeaf(int i) {
+    WorldBox box = worldBoxes[i];
+    AABB bounds = AABB(box.lower, box.upper);
+    writeNode(count-1+i, bounds, ivec4(-1,-1,box.box,box.actor));
+    return aabbCenter(bounds);
+}
+
+AABB reduceBounds(int lane, AABB bounds) {
+    sharedLower[lane] = bounds.lower;
+    sharedUpper[lane] = bounds.upper;
+    barrier();
+    for (int step=GROUP_SIZE/2; step>0; step>>=1) {
+        if (lane < step) {
+            sharedLower[lane] = min(sharedLower[lane], sharedLower[lane+step]);
+            sharedUpper[lane] = max(sharedUpper[lane], sharedUpper[lane+step]);
+        }
+        barrier();
+    }
+    return AABB(sharedLower[0], sharedUpper[0]);
+}
+
+uvec2 readKey(int base, int i, bool local) {
+    return local ? sharedKeys[i] : scratch[base+i];
+}
+
+bool keyLess(uvec2 a, uvec2 b) {
+    return a.x < b.x || (a.x == b.x && a.y < b.y);
+}
+
+void sortBlock(int lane, int size) {
+    for (int width=2; width<=size; width*=2) {
+        for (int step=width/2; step>0; step/=2) {
+            for (int pair=lane; pair<size/2; pair+=GROUP_SIZE) {
+                int i = pair + (pair & ~(step-1));
+                int j = i + step;
+                uvec2 a = sharedKeys[i], b = sharedKeys[j];
+                if (((i & width) == 0) ? keyLess(b,a) : keyLess(a,b)) {
+                    sharedKeys[i] = b;
+                    sharedKeys[j] = a;
+                }
+            }
+            barrier();
+        }
+    }
+}
+
+// 唯一键的组内序号加上相邻段中严格小于它的键数，尾段允许不足 span。
+void mergeKey(int i) {
+    uvec2 key = scratch[offset+i];
+    int start = (i / span) * span;
+    int other = start ^ span;
+    int lo = 0, hi = min(span, count-other);
+    while (lo < hi) {
+        int mid = (lo+hi)/2;
+        if (keyLess(scratch[offset+other+mid],key)) lo = mid+1;
+        else hi = mid;
+    }
+    scratch[count-offset+min(start,other)+(i-start)+lo] = key;
+}
+
+// 两个排序键的公共二进制前缀长度
+int keyPrefix(
+    int offset,
+    int count,
+    bool useShared,
+    int i,
+    int j
+) {
+
+    if (j < 0 || j >= count) {
+        return -1;
+    }
+
+    uvec2 a = readKey(
+        offset, i, useShared
+    );
+
+    uvec2 b = readKey(
+        offset, j, useShared
+    );
+
+    uint difference = a.x ^ b.x;
+
+    if (difference != 0u) {
+
+        return 31 - findMSB(difference);
+    }
+
+    difference = a.y ^ b.y;
+
+    if (difference != 0u) {
+
+        return 63 - findMSB(difference);
+    }
+
+    return 64;
+}
+
+// 确定内部节点覆盖的排序区间
+ivec2 determineRange(
+    int offset,
+    int count,
+    bool useShared,
+    int index
+) {
+
+    int left = keyPrefix(
+        offset, count, useShared,
+        index, index - 1
+    );
+
+    int right = keyPrefix(
+        offset, count, useShared,
+        index, index + 1
+    );
+
+    int direction = right > left ? 1 : -1;
+
+    int minPrefix = keyPrefix(
+        offset, count, useShared,
+        index, index - direction
+    );
+
+    int limit = 2;
+
+    while (keyPrefix(
+        offset, count, useShared,
+        index,
+        index + limit * direction
+    ) > minPrefix) {
+
+        limit <<= 1;
+    }
+
+    int length = 0;
+
+    for (int step = limit >> 1;
+    step > 0;
+    step >>= 1) {
+
+        int next =
+        index + (length + step) * direction;
+
+        if (keyPrefix(
+            offset, count, useShared,
+            index, next
+        ) > minPrefix) {
+
+            length += step;
+        }
+    }
+
+    int end = index + length * direction;
+
+    return ivec2(
+    min(index, end),
+    max(index, end)
+    );
+}
+
+// 在排序区间内寻找左右子树的分界位置
+int findSplit(
+    int offset,
+    int count,
+    bool useShared,
+    int first,
+    int last
+) {
+
+    int prefix = keyPrefix(
+        offset, count, useShared,
+        first, last
+    );
+
+    int split = first;
+
+    int step = last - first;
+
+    do {
+
+        step = (step + 1) >> 1;
+
+        int candidate = split + step;
+
+        if (candidate < last
+        && keyPrefix(
+            offset, count, useShared,
+            first, candidate
+        ) > prefix) {
+
+            split = candidate;
+        }
+
+    } while (step > 1);
+
+    return split;
+}
+
+AABB sortedLeaf(int i) {
+    return nodeBounds(count - 1 + int(readKey(offset,i,stage==0).y));
+}
+
+void buildInternal(int i) {
+    ivec2 range = determineRange(offset,count,stage==0,i);
+    int split = findSplit(offset,count,stage==0,range.x,range.y);
+    int left = split == range.x ? count-1+int(readKey(offset,split,stage==0).y) : split;
+    int right = split+1 == range.y ? count-1+int(readKey(offset,split+1,stage==0).y) : split+1;
+    AABB bounds = emptyAABB();
+    // 依次取能完整落入节点区间的最大对齐块，边界才逐叶合并。
+    for (int j=range.x; j<=range.y;) {
+        if ((j & (GROUP_SIZE-1)) == 0 && j+GROUP_SIZE-1 <= range.y) {
+            bounds = mergeAABB(bounds, loadBounds(count/8 + j/GROUP_SIZE));
+            j += GROUP_SIZE;
+        } else if ((j & 7) == 0 && j+7 <= range.y) {
+            bounds = mergeAABB(bounds, loadBounds(j/8));
+            j += 8;
+        } else {
+            bounds = mergeAABB(bounds, sortedLeaf(j));
+            ++j;
+        }
+    }
+    writeNode(i,bounds,ivec4(left,right,-1,-1));
+}
+
+void main() {
+    int lane = int(gl_LocalInvocationID.x);
+    int group = int(gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x);
+    int i = group * GROUP_SIZE + lane;
+    int groups = (count + GROUP_SIZE-1)/GROUP_SIZE;
+    if (group >= groups) {
+        if (count == 0 && lane == 0) bvhHeader = ivec4(-1,0,0,0);
+        return;
+    }
+    bool local = stage == 0;
+    int stride = local ? GROUP_SIZE : groups * GROUP_SIZE;
+    AABB centers = emptyAABB();
+    if (stage <= 2) {
+        if (stage == 2) {
+            for (int j=lane; j<groups; j+=GROUP_SIZE) {
+                centers = mergeAABB(centers,loadBounds(j));
+            }
+        } else {
+            for (int j=i; j<count; j+=stride) {
+                vec3 c = prepareLeaf(j);
+                centers = mergeAABB(centers,AABB(c,c));
+            }
+        }
+        centers = reduceBounds(lane,centers);
+        if (lane == 0) {
+            if (stage == 1) saveBounds(group,centers,0u);
+            else {
+                bvhHeader = ivec4(0,2*count-1,count,0);
+                if (!local) saveBounds(groups,centers,0u);
+            }
+        }
+        if (!local) return;
+        syncGroup();
+    }
+    if (local || stage == 3) {
+        if (!local) centers = loadBounds(groups);
+        vec3 extent = centers.upper - centers.lower;
+        int size = local ? nextPowerOfTwo(count) : GROUP_SIZE;
+        for (int j=lane; j<size; j+=GROUP_SIZE) {
+            int id = group*GROUP_SIZE+j;
+            uvec2 key = uvec2(0xffffffffu);
+            if (id < count) {
+                vec3 c = aabbCenter(nodeBounds(count-1+id));
+                vec3 p = (c-centers.lower)/max(extent,vec3(1e-30));
+                key = uvec2(mortonCode(p),uint(id));
+            }
+            sharedKeys[j] = key;
+        }
+        barrier();
+        sortBlock(lane,size);
+        if (!local) {
+            if (i < count) scratch[i] = sharedKeys[lane];
+            return;
+        }
+    }
+    if (stage == 4) {
+        if (i < count) mergeKey(i);
+        return;
+    }
+    if (local || stage == 5) {
+        // 相邻线程各取一个有序叶。归约到 8 和 128 时分别保存完整区间。
+        for (int base=group*GROUP_SIZE; base<count; base+=stride) {
+            int index=base+lane;
+            AABB leaf=emptyAABB();
+            if (index<count) leaf=sortedLeaf(index);
+            sharedLower[lane]=leaf.lower;
+            sharedUpper[lane]=leaf.upper;
+            barrier();
+            for (int size=1; size<GROUP_SIZE; size*=2) {
+                if ((lane & (size*2-1))==0) {
+                    sharedLower[lane]=min(sharedLower[lane],sharedLower[lane+size]);
+                    sharedUpper[lane]=max(sharedUpper[lane],sharedUpper[lane+size]);
+                    if (size==4 && index+7<count) saveBounds(index/8,AABB(sharedLower[lane],sharedUpper[lane]),0u);
+                }
+                barrier();
+            }
+            if (lane==0 && base+GROUP_SIZE<=count)
+                saveBounds(count/8 + base/GROUP_SIZE,AABB(sharedLower[0],sharedUpper[0]),0u);
+            barrier();
+        }
+        if (!local) return;
+        syncGroup();
+    }
+    if (local || stage == 6) {
+        for (int j=i; j<count-1; j+=stride) buildInternal(j);
+        if (!local) return;
+        syncGroup();
+    }
+    // 左子树最右路径共享同一后继。每个后继只有一个写入者。
+    for (int j=i; j<count-1; j+=stride) {
+        ivec2 children = bvhNodes[j].links.xy;
+        int tail = children.x;
+        while (tail >= 0) {
+            bvhNodes[tail].escape = children.y;
+            tail = bvhNodes[tail].links.y;
+        }
+    }
+}

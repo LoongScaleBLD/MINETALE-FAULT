@@ -1,0 +1,35 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(set = 1, binding = 0) uniform sampler2D uColor;
+layout(rg8, set = 1, binding = 16) uniform writeonly image2D uEdges;
+
+// 主画面已完成色调映射，透明轮廓也参与检测。反射的 alpha 存深度
+vec4 perceptual(ivec2 p) {
+    vec4 c = texelFetch(uColor, clamp(p, ivec2(0), textureSize(uColor, 0)-1), 0);
+#ifdef DT_DISPLAY
+    return vec4(c.rgb*c.a, c.a);
+#else
+    return vec4(sqrt(c.rgb / (1.0 + c.rgb)), 0);
+#endif
+}
+
+float difference(vec4 a, vec4 b) {
+    vec4 d = abs(a - b);
+    return max(max(d.r, d.g), max(d.b, d.a));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, imageSize(uEdges)))) return;
+    const ivec2 x = ivec2(1, 0), y = ivec2(0, 1);
+    vec4 c = perceptual(p), left = perceptual(p-x), top = perceptual(p-y);
+    vec2 delta = vec2(difference(c,left), difference(c,top));
+    vec2 edges = step(vec2(0.1), delta);
+    if (any(greaterThan(edges, vec2(0)))) {
+        float strongest = max(max(delta.x, delta.y),
+            max(difference(c,perceptual(p+x)), difference(c,perceptual(p+y))));
+        strongest = max(strongest, max(difference(c,perceptual(p-2*x)), difference(c,perceptual(p-2*y))));
+        edges *= step(vec2(strongest), 2.0 * delta);
+    }
+    imageStore(uEdges, p, vec4(edges, 0, 0));
+}

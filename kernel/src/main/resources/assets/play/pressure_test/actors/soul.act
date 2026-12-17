@@ -1,0 +1,75 @@
+actor {
+    boolean interpolated
+    int serial = -1
+    int family
+    int longitude
+    int threadPhase
+    double layer
+    int phase
+    double parabola
+    double orbitX
+    double orbitY
+    double curl
+    double crest
+    double radius
+    double size
+
+    onStep {
+        if (serial < 0) {
+            serial = nextSoul
+            nextSoul = nextSoul + 1
+            family = serial % 4
+            longitude = ((serial / 4) * 73) % 1024
+            if (serial < 3) { longitude = serial * 280 }
+            threadPhase = ((serial / 4096) % 4) * 256 + ((serial / 16384) % 4) * 3
+            layer = toDouble(serial / 65536) / 15.0
+            setModel("SOUL")
+            setInterpolation(false)
+        }
+
+        phase = (longitude + clock * 2) % 1024
+        parabola = toDouble(phase % 512) / 256.0 - 1.0
+        orbitX = 1.0 - parabola * parabola
+        if (phase >= 512) { orbitX = 0.0 - orbitX }
+        phase = (phase + 256) % 1024
+        parabola = toDouble(phase % 512) / 256.0 - 1.0
+        orbitY = 1.0 - parabola * parabola
+        if (phase >= 512) { orbitY = 0.0 - orbitY }
+        phase = (longitude * 3 + clock * 5 + threadPhase) % 1024
+        parabola = toDouble(phase % 512) / 256.0 - 1.0
+        curl = 1.0 - parabola * parabola
+        if (phase >= 512) { curl = 0.0 - curl }
+        phase = (phase + 256) % 1024
+        parabola = toDouble(phase % 512) / 256.0 - 1.0
+        crest = 1.0 - parabola * parabola
+        if (phase >= 512) { crest = 0.0 - crest }
+
+        if (family == 0) {
+            radius = 46.0 + (6.0 + layer * 0.8) * curl
+            setPosition(vec3(radius * orbitX, radius * orbitY, (8.0 + layer * 1.2) * crest))
+        } else {
+            if (family == 1) {
+                radius = 22.0 + 9.0 * curl + layer * 1.0
+                setPosition(vec3(radius * orbitX, radius * orbitY, 13.0 * crest + layer * 0.8))
+            } else {
+                if (family == 2) {
+                    radius = 35.0 + 3.0 * curl + layer * 0.8
+                    setPosition(vec3(radius * orbitX, 0.45 * radius * orbitY + 3.0 * crest, 0.86 * radius * orbitY + 4.0 * curl))
+                } else {
+                    radius = 5.0 + 11.0 * crest * crest + 0.8 * layer
+                    setPosition(vec3(radius * orbitX, radius * orbitY, 25.0 * crest + 0.7 * layer))
+                }
+            }
+        }
+        size = 0.38 + 0.16 * curl + 0.1 * layer
+        setScale(vec3(size, size, size * (1.0 + 0.3 * crest)))
+        setRotation(25.0 * curl, 70.0 + 28.0 * crest, toDouble((longitude + clock * 4) % 1024) * 0.3515625)
+        if (serial < 3) {
+            setPosition(vec3((toDouble(serial) - 1.0) * 2.7 + 0.8 * orbitX,
+                -106.4 + 0.45 * crest, 9.3 + 0.28 * curl))
+            setScale(vec3(1.4, 1.4, 1.4))
+            setRotation(8.0 * curl, 78.0 + 8.0 * crest, 12.0 * orbitX)
+        }
+        if (!interpolated) { setInterpolation(true) interpolated = true }
+    }
+}

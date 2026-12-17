@@ -1,0 +1,97 @@
+#version 450
+layout(push_constant) uniform Parameters { ivec2 uShadowGrid; bool uWrite; };
+#define DT_BUILD_RAY_BOUNDS
+#include "../data/shadow_bounds.glsl"
+#include "../data/light.glsl"
+#include "area_projection.glsl"
+layout(local_size_x = 32, local_size_y = 16) in;
+void main() {
+    uint job = gl_WorkGroupID.x * PROJECTIONS_PER_GROUP + gl_LocalInvocationID.y;
+    if (volumeOverflow() || job >= dispatch2.x) return;
+    uvec2 projection = projections[job];
+    uint q = (projection.x >> LAYER_BITS) & VOLUME_MASK;
+    Volume vol = loadVolume(q);
+    int layer = int(projection.x & LAYER_MASK);
+    ivec4 rect = ivec4((uvec4(projection.y) >> uvec4(0, 8, 16, 24)) & 255u);
+    int axis = layer / 2 % 3;
+    int x = (axis + 1) % 3, y = (axis + 2) % 3;
+    ivec2 extent = rect.zw - rect.xy + 1;
+    if (lights[layer / SHADOW_CUBE_FACES].type == LIGHT_AREA) {
+        float r = 0.5*lights[layer/SHADOW_CUBE_FACES].positionRadius.w;
+        uint flags = (projection.x >> 31) << 20;
+        vec4 limits = volumeRows[3u*q+3u];
+        vec4 diagonal = volumeRows[3u*q+4u];
+        vec3 depth = volumeRows[3u*q+5u].xyz;
+        float h = depth.x;
+        for (int i = int(gl_LocalInvocationID.x); i < extent.x*extent.y; i += 32) {
+            ivec2 cell = rect.xy + ivec2(i%extent.x,i/extent.x);
+            // 接收点必有 r + y*a <= p.xz <= -r + y*b。每格只需存第一次可能进入半影的深度。
+            vec2 a = areaSlopes(vec2(cell)-0.001);
+            vec2 b = areaSlopes(vec2(cell)+1.001);
+            vec2 dist = min(b-limits.xy,limits.zw-a);
+            vec2 diag = min(vec2(b.x+b.y,b.x-a.y)-diagonal.xy,diagonal.zw-vec2(a.x+a.y,a.x-b.y));
+            float width = min(min(dist.x,dist.y),0.5*min(diag.x,diag.y));
+            if (width <= 0.0) continue;
+            uint nearKey = min(4094u,shadowDepthKey(max(h,r/width))) & 4094u;
+            int slot = cellIndex(layer,cell);
+            int cursor = slot + (1+areaBucket(nearKey,2.0*r))*uShadowGrid.x*uShadowGrid.x;
+            if (uWrite) {
+                uint where = atomicAdd(entries[cellCursorIndex(cursor)],1u);
+                if (where > CURSOR_MASK) continue;
+                entries[volumeReferenceIndex(where)] = q | flags | (nearKey << 20);
+            } else {
+                atomicMax(entries[volumeReferenceIndex(uint(slot))],4095u-nearKey);
+                if (flags != 0u && depth.y > 0.0) {
+                    // 在盒心深度上截取所有可能光线的截面。整个截面落在盒内时，远处的接收点必然全暗。
+                    vec2 mid = 0.5*depth.y*(a+b);
+                    vec2 ext = 0.5*depth.y*(b-a)+r;
+                    mat4x3 cube = transpose(mat3x4(volumeRows[q*3u],volumeRows[q*3u+1u],volumeRows[q*3u+2u]));
+                    vec3 center = cube*vec4(mid.x,depth.y,mid.y,1);
+                    vec3 support = abs(cube[0])*ext.x+abs(cube[2])*ext.y;
+                    if (all(lessThan(abs(center)+support,vec3(0.9999)))) {
+                        uint farKey = (shadowDepthKey(depth.z)>>4)+1u;
+                        if (farKey < SUBDIVIDED) atomicMax(entries[cellCursorIndex(slot)],NO_BLOCKER-farKey);
+                    }
+                }
+                atomicAdd(entries[cellCursorIndex(cursor)],1u);
+                atomicAdd(entries[cellCountIndex(slot)],1u);
+            }
+        }
+        return;
+    }
+    vec3 n = vol.cap;
+    // 对四个侧平面分别求格内最大值。仅当整格位于某个平面外才跳过
+    mat4x3 sides = mat4x3(n + vol.u, n - vol.u, n + vol.v, n - vol.v);
+    vec4 pad = (abs(transpose(sides)[x]) + abs(transpose(sides)[y])) * (1.001 / uShadowGrid.x);
+    for (int i = int(gl_LocalInvocationID.x); i < extent.x * extent.y; i += 32) {
+        ivec2 cell = rect.xy + ivec2(i % extent.x, i / extent.x);
+        vec3 r;
+        r[axis] = (layer & 1) == 0 ? 1.0 : -1.0;
+        r[x] = (cell.x + 0.5) * (2.0 / uShadowGrid.x) - 1.0;
+        r[y] = (cell.y + 0.5) * (2.0 / uShadowGrid.x) - 1.0;
+        vec4 center = r * sides;
+        if (any(lessThan(center, -pad))) continue;
+        int slot = cellIndex(layer, cell);
+        // w = dot(cap, d) 必须大于 1 才能遮挡。用格内最大斜率求出最早可能遮挡的距离
+        float slope = dot(n, r);
+        float width = (abs(n[x]) + abs(n[y])) * (1.001 / uShadowGrid.x);
+        float error = dot(abs(n), vec3(0.0000015));
+        uint nearKey = min(4095u, shadowDepthKey(1.0 / max(slope + width + error, 1e-15)));
+        if (uWrite) {
+            uint where = atomicAdd(entries[cellCursorIndex(slot)], 1u) & CURSOR_MASK;
+            entries[volumeReferenceIndex(where)] = q | (nearKey << 20);
+        } else {
+            // 近界与远界可能来自不同的面。反向编码使两者都能从全零开始原子归约
+            atomicMax(entries[volumeReferenceIndex(uint(slot))], 4095u - nearKey);
+            float least = slope - CELL_MARGIN * width - error;
+            // 镂空图集只有在整个扩大格落于已验证的实心内区时，才能给出遮挡远界
+            float inset = vol.opaque ? 0.0 : 0.00255 * (slope + CELL_MARGIN * width);
+            if (vol.material < 0 && least > 0.0 &&
+                    all(greaterThan(center, CELL_MARGIN * pad + inset + error))) {
+                uint farKey = (shadowDepthKey(1.0 / least + 0.000002) >> 4) + 1u;
+                if (farKey < SUBDIVIDED) atomicMax(entries[cellCursorIndex(slot)], NO_BLOCKER - farKey);
+            }
+            atomicAdd(entries[cellCountIndex(slot)], 1u);
+        }
+    }
+}

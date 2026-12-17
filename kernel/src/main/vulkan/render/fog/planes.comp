@@ -1,0 +1,217 @@
+#version 450
+layout(push_constant) uniform Parameters { int uProjected; int uReferenceLimit; int uLights[16]; };
+#include "../../lib/camera.glsl"
+#include "../data/light.glsl"
+#include "../data/actor.glsl"
+#include "../data/world.glsl"
+#include "../../lib/box_geometry.glsl"
+#define DT_BUILD_RAY_BOUNDS
+#include "planes.glsl"
+
+// 一组处理一盏灯和一个世界盒。组内协作写入跨越的全部扇区。
+layout(local_size_x=32) in;
+
+float reach(vec3 axis, mat3 axes) {
+    return dot(abs(axis*axes),vec3(1));
+}
+
+// 盒及其全部延伸方向都在同一裁剪平面之外时，才可剔除整个遮挡体。
+bool outside(vec3 axis, vec3 center, vec3 source, mat3 axes, float k) {
+    float radius = reach(axis,axes);
+    return dot(axis,center)+radius < -1e-4 && dot(axis,source)+k*radius < -1e-4;
+}
+
+bool culled(vec3 center, vec3 source, mat3 axes, float k) {
+    vec3 forward = uCameraForwardAndMode.xyz;
+    if (outside(forward,center,source,axes,k)) return true;
+    if (isPerspective()) {
+        for (int dim=0; dim<2; ++dim) {
+            vec3 side = vec3(uView[0][dim],uView[1][dim],uView[2][dim])*uProjection[dim][dim];
+            if (outside(forward+side,center,source,axes,k) ||
+                outside(forward-side,center,source,axes,k)) return true;
+        }
+    }
+    return false;
+}
+
+void project(int index, uint kind, uint extra, Pencil lens, vec3 center, vec3 source, mat3 axes) {
+    // 透视下极平面通过相机和光心。正交下极平面通过光心且平行于视线。
+    vec2 p = projectAxis(lens,isPerspective() ? center : source);
+    float scale = isPerspective() ? 1.0 : lens.k;
+    vec2 u = projectAxis(lens,axes[0])*scale;
+    vec2 v = projectAxis(lens,axes[1])*scale;
+    vec2 w = projectAxis(lens,axes[2])*scale;
+    float angle = polar(p);
+    float lo = 0.0, hi = 0.0;
+    for (int i=0; i<((kind&WHOLE_BOX)!=0u ? 2 : 1); ++i) {
+        vec2 a = i==0 ? p-w : p+w;
+        vec4 q = vec4(polar(a+u+v),polar(a+u-v),polar(a-u+v),polar(a-u-v));
+        q = fract(q-angle+0.5)-0.5;
+        lo = min(lo,min(min(q.x,q.y),min(q.z,q.w)));
+        hi = max(hi,max(max(q.x,q.y),max(q.z,q.w)));
+    }
+    int sectors = sectorCount();
+    int first = int(floor((angle+lo)*sectors-0.01));
+    int last = int(floor((angle+hi)*sectors+0.01));
+    if (hi-lo>=0.49998 || dot(p,p)<1e-12 || scale==0.0) {
+        first = 0;
+        last = sectors-1;
+    }
+    int slot = int(gl_WorkGroupID.y);
+    for (int k=first+int(gl_LocalInvocationIndex); k<=last; k+=32) {
+        int id = slot*sectors+(k&(sectors-1));
+        uint next = atomicAdd(fogWords[id],1u+(extra<<COUNT_BITS))&COUNT_MASK;
+        if (next < uint(uReferenceLimit)) {
+            uint word = referenceWord(id)+next;
+            fogRows[word>>2][word&3u] = uint(index)|kind;
+        }
+    }
+}
+
+// 逆矩阵常数项以相机为原点，避免相机远离世界原点时在逐像素阶段相减
+vec4 row(vec3 normal, vec3 center) {
+    return vec4(normal,-dot(normal,center));
+}
+
+bool validAxes(mat3 axes) {
+    vec3 u = axes[0], v = axes[1], w = axes[2];
+    float det = dot(cross(u,v),w);
+    return abs(det)>1e-20 && det*det>1e-12*dot(u,u)*dot(v,v)*dot(w,w);
+}
+
+// 视线在第一次接触不透明外表面处截断。外壳完全在近裁剪面前方时，内部壁板没有独立贡献。
+// 相机在壳内、近裁剪面切入外壳或面光穿过外壳时，保留各壁板的遮挡区间。
+bool exterior(Actor actor, int first, Light light, Pencil lens, out mat4 transform, out vec3 halfSize) {
+    // Boundary.createSolid 的前两块壁板覆盖了完整的 YZ 截面，分别给出负 X 和正 X 外界。
+    Box left = boxes[first], right = boxes[first+1];
+    if (left.flags.z!=63 || right.flags.z!=63 || inverted(left) || inverted(right)) return false;
+    vec3 lo = left.transform[3].xyz-left.halfSize.xyz;
+    vec3 hi = right.transform[3].xyz+right.halfSize.xyz;
+    halfSize = 0.5*(hi-lo);
+    if (any(lessThanEqual(halfSize,vec3(0)))) return false;
+    transform = actor.transform;
+    mat3 m = mat3(transform);
+    vec3 center = transform[3].xyz+m*(0.5*(lo+hi));
+    transform[3].xyz = center;
+    mat3 axes = mat3(m[0]*halfSize.x,m[1]*halfSize.y,m[2]*halfSize.z);
+    if (!validAxes(axes)) return false;
+    vec3 forward = uCameraForwardAndMode.xyz;
+    // 覆盖透视和正交的近裁剪距离，另留数值余量。
+    if (dot(forward,center-uCameraPosition.xyz)<=reach(forward,axes)+0.25) return false;
+    return light.type!=LIGHT_AREA ||
+            dot(lens.normal,center-light.positionRadius.xyz)>reach(lens.normal,axes)+1e-5;
+}
+
+// 半空间 n·P+w >= 0 的原点为相机。透视下代入 P=t·ray 并除以 t，得到 1/t 的约束。
+// 正交下各视线平行，用视面位置直接约束 t。预存点积系数与上下界方向，免去逐像素的九次除法。
+void putPlane(int address, vec4 plane) {
+    float f = isPerspective() ? plane.w : dot(plane.xyz,uCameraForwardAndMode.xyz);
+    vec3 axis = isPerspective() ? plane.xyz : vec3((mat3(uView)*plane.xyz).xy,plane.w);
+    fogRows[address] = floatBitsToUint(vec4(axis*((f<0.0 ? 1.0 : -1.0)/max(abs(f),1e-20)),f));
+}
+
+// 盒上点沿光束延伸 λ 后，各局部坐标满足 |p−λa| <= 1+λk。每对轴消去 λ 得两个侧面。
+// 两个速度均小于 k 时只限制 λ 的下界，用恒成立的半空间填充。
+void sidePlanes(int address, vec4 p, vec4 q, float a, float b, float k) {
+    vec4 first = vec4(0,0,0,a+b)+(b+k)*p-(a-k)*q;
+    vec4 second = vec4(0,0,0,a+b)+(a+k)*q-(b-k)*p;
+    vec4 side = vec4(0,0,0,b-a)+(b-k)*p-(a-k)*q;
+    putPlane(address,   a>=k ? first  : b>=k ? side  : vec4(0,0,0,1));
+    putPlane(address+1, b>=k ? second : a>=k ? -side : vec4(0,0,0,1));
+}
+
+void main() {
+    int slot = int(gl_WorkGroupID.y);
+    int lamp = sourceLight(slot);
+    int id = int(gl_WorkGroupID.x);
+    int start = (slot*worldCount+id)*BOX_FACE_COUNT;
+    WorldBox instance = worldBoxes[id];
+    Box box = boxes[instance.box];
+    Light light = lights[lamp];
+    Pencil lens = lightPencil(light);
+    Actor actor = actors[instance.actor];
+    int local = id-actor.model.y;
+    mat4 transform;
+    vec3 halfSize;
+    bool shell = actor.model.z!=0 && exterior(actor,instance.box-local,light,lens,transform,halfSize);
+    if (shell) {
+        if (local!=0) return;
+    } else {
+        transform = boxTransform(actor.transform,box.transform);
+        halfSize = box.halfSize.xyz;
+    }
+    mat3 linear = mat3(transform);
+    vec3 center = transform[3].xyz-uCameraPosition.xyz;
+    vec3 delta = transform[3].xyz-light.positionRadius.xyz;
+    mat3 axes = mat3(linear[0]*halfSize.x,linear[1]*halfSize.y,linear[2]*halfSize.z);
+    float height = dot(lens.normal,delta);
+    float radius = reach(lens.normal,axes);
+    bool area = lamp>=pointLightEnd;
+    if (area && height+radius<=0.0) return;
+
+    // 完整不透明盒的所有投影合并成一个凸体。跨越发光平面的盒按面分别裁剪。
+    vec3 u = axes[0], v = axes[1], w = axes[2];
+    vec3 n = cross(u,v);
+    float det = dot(n,w);
+    bool solid = box.flags.z==63 && !inverted(box) && all(greaterThan(halfSize,vec3(0)))
+            && validAxes(axes)
+            && (!area || height>radius+1e-6);
+    if (solid) {
+        vec3 source = delta*lens.k+lens.d*lens.normal;
+        if (culled(center,source,axes,lens.k)) return;
+        if (gl_LocalInvocationIndex==0u) {
+            vec3 x = cross(v,w)/det, y = cross(w,u)/det, z = n/det;
+            vec3 slope = vec3(dot(x,source),dot(y,source),dot(z,source));
+            // 各局部轴统一朝光束延伸方向。利用六个面槽存三端面、六侧面和三行世界到盒的变换。
+            vec4 a = row(slope.x<0.0 ? -x : x,center);
+            vec4 b = row(slope.y<0.0 ? -y : y,center);
+            vec4 c = row(slope.z<0.0 ? -z : z,center);
+            slope = abs(slope);
+            int base = 3*start;
+            float k = lens.k;
+            vec4 one = vec4(0,0,0,1);
+            putPlane(base,   slope.x>=k ? a+one : one);
+            putPlane(base+1, slope.y>=k ? b+one : one);
+            putPlane(base+2, slope.z>=k ? c+one : one);
+            sidePlanes(base+3,a,b,slope.x,slope.y,k);
+            sidePlanes(base+5,b,c,slope.y,slope.z,k);
+            sidePlanes(base+7,c,a,slope.z,slope.x,k);
+            if (!shell) {
+                fogRows[base+9] = floatBitsToUint(a);
+                fogRows[base+10] = floatBitsToUint(b);
+                fogRows[base+11] = floatBitsToUint(c);
+            }
+        }
+        uint kind = WHOLE_BOX | (shell ? EXTERIOR_SHELL : 0u);
+        project(start,kind,0u,lens,center,source,axes);
+        return;
+    }
+
+    // 镂空、单面、反向或退化几何只要求当前面有面积。[source U V] 的逆给出端面距离和齐次 UV。
+    bool reversed = boxFaceReversed(box,linear);
+    for (int face=0; face<BOX_FACE_COUNT; ++face) {
+        if (!faceVisible(box,face)) continue;
+        vec3 offset = linear*boxFaceCenter(box,face);
+        vec3 c = center+offset;
+        vec3 fromLamp = delta+offset;
+        vec3 x = linear*boxFaceU(box,face);
+        vec3 y = linear*boxFaceV(box,face);
+        mat3 faceAxes = mat3(x,y,vec3(0));
+        if (area && dot(lens.normal,fromLamp)+reach(lens.normal,faceAxes)<=0.0) continue;
+        vec3 source = fromLamp*lens.k+lens.d*lens.normal;
+        vec3 normal = cross(x,y);
+        float divisor = dot(normal,source);
+        if ((reversed ? divisor : -divisor)<=1e-24 || culled(c,source,faceAxes,lens.k)) continue;
+        int index = start+face;
+        if (gl_LocalInvocationIndex==0u) {
+            int base = 3*index;
+            fogRows[base]   = floatBitsToUint(row(normal/divisor,c));
+            fogRows[base+1] = floatBitsToUint(row(cross(y,source)/divisor,c));
+            fogRows[base+2] = floatBitsToUint(row(cross(source,x)/divisor,c));
+        }
+        uint kind = (box.flags.z&(1<<face))==0 ? CUTOUT_FACE : 0u;
+        // 镂空面需要沿纹素边界行进。缺面的盒往往只有很短的区间，合并时也比整盒昂贵
+        uint extra = kind==CUTOUT_FACE ? 24u : (box.flags.x!=63 ? 7u : 0u);
+        project(index,kind,extra,lens,c,source,faceAxes);
+    }
+}

@@ -1,0 +1,12 @@
+plugins { id 'java-library' }
+
+apply from: rootProject.file('kernel/gradle/mod-metadata.gradle')
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+repositories { mavenCentral() }
+
+dependencies {
+    // Implementation提供内核、LWJGL 和对应的原生库
+    compileOnly project(path: ':kernel', configuration: 'actAnalysisElements')
+    compileOnly 'org.lwjgl:lwjgl-opengl:3.3.3'
+}

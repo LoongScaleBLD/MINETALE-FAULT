@@ -1,0 +1,49 @@
+#version 450
+#include "../data/actor.glsl"
+#include "../data/box.glsl"
+#include "../data/model.glsl"
+#include "../data/world.glsl"
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params { uvec2 address; };
+// VkAccelerationStructureInstanceKHR，三个行向量和四个 32 位字
+struct Instance { vec4 x; vec4 y; vec4 z; uint mask; uint flags; uvec2 blas; };
+layout(std430, set=1, binding=25) writeonly buffer Instances { Instance instances[]; };
+
+void main() {
+    uint index = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 128u;
+    if (index >= uint(worldCount)) return;
+    ivec2 id=ivec2(worldBoxes[index].box,worldBoxes[index].actor);
+    Actor actor = actors[id.y];
+    Box box = boxes[id.x];
+    mat4 m = boxTransform(actor.transform, box.transform);
+    vec3 h = box.halfSize.xyz;
+    m[0] *= h.x;
+    m[1] *= h.y;
+    m[2] *= h.z;
+    float d = abs(determinant(mat3(m)));
+    vec3 span = vec3(length(m[0].xyz), length(m[1].xyz), length(m[2].xyz));
+    float longest = max(span.x, max(span.y, span.z));
+    // 退化或病态的仿射变换交回原求交器。用世界包围盒筛选候选，保持实例活跃
+    bool valid = validInverse(inverses[id.y]) && validInverse(inverses[getActorCount()+id.x])
+        && all(greaterThan(h, vec3(0))) && all(greaterThan(span, vec3(longest * 1e-6)))
+        && d > 1e-6 * span.x * span.y * span.z && !isinf(d);
+    if (!valid) {
+        vec3 lo = worldBoxes[index].lower, hi = worldBoxes[index].upper.xyz;
+        vec3 center = (hi + lo) * 0.5;
+        vec3 radius = (hi - lo) * 0.5 + max(vec3(1.0), abs(center)) * 1e-5;
+        m = mat4(1.0);
+        m[0].x = radius.x;
+        m[1].y = radius.y;
+        m[2].z = radius.z;
+        m[3].xyz = center;
+    } else {
+        // 放宽候选边界，避免实例逆变换舍入排除共面候选。最终距离由原始 Box 决定
+        m[0] *= 1.00001;
+        m[1] *= 1.00001;
+        m[2] *= 1.00001;
+    }
+    m = transpose(m);
+    instances[index] = Instance(m[0], m[1], m[2], 0xff000000u,
+                                0u, address);
+}

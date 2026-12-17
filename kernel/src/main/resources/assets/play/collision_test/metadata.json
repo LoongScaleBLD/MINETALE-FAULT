@@ -1,0 +1,7 @@
+{
+  "formatVersion": 1,
+  "version": "1.0.0",
+  "name": "Soul Collision Test",
+  "authors": ["LoongScaleBLD"],
+  "description": "一个可以操控的灵魂。一个较大的灵魂和一个稍大的灵魂，前者碰撞时会跳起来，后者会被推着走。"
+}

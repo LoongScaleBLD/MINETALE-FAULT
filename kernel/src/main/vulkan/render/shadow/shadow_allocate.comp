@@ -1,0 +1,46 @@
+#version 450
+layout(push_constant) uniform Parameters { ivec2 uShadowGrid; };
+#define DT_BUILD_RAY_BOUNDS
+#include "../data/shadow_bounds.glsl"
+#include "../data/light.glsl"
+layout(local_size_x = 128) in;
+shared uint size;
+shared uint start;
+void main() {
+    if (gl_LocalInvocationIndex == 0u) size = 0u;
+    barrier();
+    int i = int(gl_GlobalInvocationID.x);
+    int stride = uShadowGrid.x*uShadowGrid.x;
+    int layer = i/stride;
+    bool area = i < shadowCells() && lights[layer/SHADOW_CUBE_FACES].type == LIGHT_AREA;
+    bool valid = !area || layer%SHADOW_CUBE_FACES == 0;
+    uint n = valid && i<shadowCells() ? entries[cellCountIndex(i)] : 0u;
+    uint offset = atomicAdd(size,area ? min(n,AREA_LIMIT) : n);
+    if (!area && n >= 32u && n <= DENSE_LIMIT && dispatch2.x < MAX_PROJECTIONS) {
+        uint job = atomicAdd(dispatch2.y, 1u);
+        if (job < MAX_PROJECTIONS - dispatch2.x) projections[MAX_PROJECTIONS-1u-job] = uvec2(i,n);
+    }
+    barrier();
+    // 每组只申请一次全局空间，超限时整帧回退，跳过第二次写入
+    if (gl_LocalInvocationIndex == 0u) {
+        start = atomicAdd(entries[referenceAllocatorIndex()], size);
+        if (start + size > uint(volumeReferenceCapacity())) atomicOr(dispatch2.w, 2u);
+    }
+    barrier();
+    if (valid && i < shadowCells()) {
+        if (area) {
+            uint base = start+offset;
+            for (int k=1; k<SHADOW_CUBE_FACES; ++k) {
+                int cursor = cellCursorIndex(i+k*stride);
+                uint count = entries[cursor];
+                // 超过预算的整段交给几何查询，保留较近各段的精确候选。
+                entries[cursor] = base+count <= start+offset+AREA_LIMIT ? base : 0x80000000u;
+                base += count;
+            }
+        }
+        uint nearKey = 4095u - entries[volumeReferenceIndex(uint(i))];
+        uint farKey = NO_BLOCKER - entries[cellCursorIndex(i)];
+        entries[cellCountIndex(i)] = n | (nearKey << 20);
+        entries[cellCursorIndex(i)] = (start + offset) | (farKey << 25);
+    }
+}

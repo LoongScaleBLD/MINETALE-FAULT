@@ -1,0 +1,181 @@
+#version 450
+#ifdef DT_CLASSIFY
+#define DT_BUILD_RAY_BOUNDS
+#endif
+#include "direct.glsl"
+layout(set=1,binding=14) uniform sampler2D uSamples;
+layout(local_size_x=8,local_size_y=8) in;
+
+float peak(vec3 c) {
+    return max(c.x,max(c.y,c.z));
+}
+
+// 单灯的光束沿光心投影放射，取垂直于放射方向的主轴。多灯或光心重合时使用邻点梯度
+vec2 edgeAxis(vec2 uv,vec2 size,vec4 value) {
+    if (FOG_LIGHT_COUNT==1) {
+        Light light = lights[0];
+        Pencil lens = lightPencil(light);
+        vec3 eye = isPerspective() ? uCameraPosition.xyz : viewToWorld(reconstructViewPosition(uv,0.0));
+        vec3 v = mat3(uView)*(lens.k*(eye-light.positionRadius.xyz)+lens.d*lens.normal);
+        vec2 radial = v.xy*vec2(uProjection[0][0],uProjection[1][1]);
+        if (isPerspective()) radial += (uv*2.0-1.0)*v.z;
+        radial *= size;
+        if (dot(radial,radial)>1e-15)
+            return abs(radial.x)>abs(radial.y) ? vec2(0,1) : vec2(1,0);
+    }
+    vec2 grad = vec2(value.y+value.w-value.x-value.z,value.z+value.w-value.x-value.y);
+    return abs(grad.x)>abs(grad.y) ? vec2(1,0) : vec2(0,1);
+}
+
+// 分类时只写无需补算的像素，返回是否要记录其原始工作坐标。
+bool resolve(ivec2 pixel,ivec2 size) {
+    if (any(greaterThanEqual(pixel,size))) return false;
+#ifdef DT_SPARSE
+    // 遮挡掩码的舍入相位跟随原坐标，任务的写入顺序可以改变。
+    sampleIndex = uvec2(pixel);
+#endif
+    // 半格平移使同组像素集中在相邻格点之间。末尾绕回，保持映射一一对应。
+    ivec2 grid = textureSize(uSamples,0);
+    ivec2 stride = size/grid;
+    pixel += stride/2;
+    pixel -= mix(ivec2(0),size,greaterThanEqual(pixel,size));
+    float z = texelFetch(uLinearDepth,pixel,0).r;
+    vec2 uv = (vec2(pixel)+0.5)/vec2(size);
+    vec3 ray = reconstructViewPosition(uv,1.0)-reconstructViewPosition(uv,0.0);
+    float distance = z>0.0 ? z : uFar;
+    float sigma = uColorDensity.w*length(ray);
+    float opacity = 1.0-exp(-sigma*distance);
+
+    // 同深度邻点优先。小于采样间隔的几何可能没有对应邻点，按光学厚度估计补偿。
+    vec2 p = uv*vec2(grid)-0.5;
+    ivec2 base;
+    vec2 pos;
+    vec2 stepSize = vec2(size)/vec2(grid);
+    if (z>0.0) {
+        // 遮挡物上的样点与实际取得深度的像素中心对齐，非整倍尺寸也按真实位置插值。
+        base = ivec2(ceil((vec2(pixel)+1.0)/stepSize-0.5))-1;
+        vec2 lower = floor((vec2(base)+0.5)*stepSize);
+        vec2 upper = floor((vec2(base)+1.5)*stepSize);
+        pos = clamp((vec2(pixel)-lower)/max(vec2(1),upper-lower),0.0,1.0);
+    } else {
+        // 与 scatter 的天空边界对齐，首尾间距比内部多出半格减半个像素。
+        vec2 extra = mix(vec2(0),0.5*(1.0-1.0/stepSize),greaterThan(grid,ivec2(2)));
+        vec2 outside = min(p-1.0,vec2(0))+max(p-vec2(grid-2),vec2(0));
+        p -= outside*extra/(1.0+extra);
+        base = ivec2(floor(p));
+        pos = fract(p);
+    }
+    vec3 sum = vec3(0);
+    vec3 lo = vec3(1e30), hi = vec3(0);
+    float total = 0.0;
+    vec4 value = vec4(0);
+    for (int k=0; k<4; ++k) {
+        ivec2 d = ivec2(k&1,k>>1);
+        vec4 tap = texelFetch(uSamples,clamp(base+d,ivec2(0),grid-1),0);
+        float depth = tap.a;
+        vec2 w = mix(1.0-pos,pos,vec2(d));
+        float bilinear = w.x*w.y;
+        float weight = 1.0-smoothstep(0.008,0.06,abs(depth-z)/max(1.0,z));
+        sum += bilinear*weight*tap.rgb;
+        total += bilinear*weight;
+        value[k] = peak(tap.rgb);
+        if (weight>0.1 || FOG_LIGHT_COUNT==1) {
+            lo = min(lo,tap.rgb);
+            hi = max(hi,tap.rgb);
+        }
+    }
+    vec3 color = sum/max(total,1e-6);
+    // 只有混合跨深度样点时才需要按光程修正照明。
+    if (total<0.25) {
+        vec3 raw = vec3(0);
+        float support = 0.0;
+        for (int k=0; k<4; ++k) {
+            ivec2 d = ivec2(k&1,k>>1);
+            vec4 tap = texelFetch(uSamples,clamp(base+d,ivec2(0),grid-1),0);
+            vec2 w = mix(1.0-pos,pos,vec2(d));
+            float bilinear = w.x*w.y;
+            float depth = tap.a;
+            float t = depth>0.0 ? depth : uFar;
+            float ratio = min(t,distance)/max(t,distance);
+            float other = bilinear*(0.001+ratio*ratio);
+            raw += other*tap.rgb*min(2.0,opacity/max(1e-8,1.0-exp(-sigma*t)));
+            support += other;
+        }
+        color = mix(raw/max(support,1e-7),color,smoothstep(0.0,0.25,total));
+    }
+
+    // 缺少同深度邻点时直接积分。单灯的强边界可能只占一小部分，保留跨深度的对比度。
+    float contrast = peak(hi-lo)/(peak(hi)+0.001);
+    float minContrast = FOG_LIGHT_COUNT<=2 ? 0.10 : 0.30;
+    float edgeLimit = FOG_LIGHT_COUNT<=2 ? 0.24 : 0.20;
+    bool sharp = abs(uAnisotropy)>0.7;
+    // 细杆和窄缝可能没有同一深度的格点，直接对该像素求积。全场采用直接求交时只补严重缺口。
+    if (FOG_LIGHT_COUNT>2 && z>0.0 && uProjected==0 && !sharp) edgeLimit = 0.015;
+    bool missing = total<edgeLimit;
+    bool edge = contrast>minContrast && (FOG_LIGHT_COUNT==1 || total>=0.68 || (FOG_LIGHT_COUNT>2 && z==0.0));
+    if (missing || edge) {
+#ifdef DT_CLASSIFY
+        return true;
+#else
+        bool split = FOG_LIGHT_COUNT<=2 && contrast>=0.27 && (z==0.0 || !sharp);
+        int count = split ? (FOG_LIGHT_COUNT==1 ? 3 : 2) : 1;
+        vec2 delta = edgeAxis(uv,vec2(size),value)/vec2(size);
+        vec3 fine = vec3(0);
+        for (int i=0; i<count; ++i) {
+            float shift = (float(i)+0.5)/count-0.5;
+            // 单灯的三条视线共用中心的间接光。直接光的遮挡仍在每个子位置独立积分。
+            float indirectWeight = count==3 ? (i==1 ? 3.0 : 0.0) : 1.0;
+            fine += scatter(uv+delta*shift,z,indirectWeight);
+        }
+        float coverage = missing ? 1.0-smoothstep(0.85*edgeLimit,edgeLimit,total) : 0.0;
+        float blend = max(coverage,smoothstep(minContrast,minContrast+0.065,contrast));
+        color = mix(color,fine/float(count),blend);
+#endif
+    }
+    imageStore(uOutput,pixel,vec4(min(color,vec3(65504)),opacity));
+    return false;
+}
+
+#ifdef DT_CLASSIFY
+// 组内先汇总需求，每个有边缘的工作组只向全局申请一次
+shared uint sizeLocal;
+shared uint firstJob;
+void main() {
+    if (gl_LocalInvocationIndex==0u) sizeLocal = 0u;
+    barrier();
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    bool work = resolve(p,imageSize(uOutput));
+    uint rank = work ? atomicAdd(sizeLocal,1u) : 0u;
+    barrier();
+    if (gl_LocalInvocationIndex==0u && sizeLocal!=0u) firstJob = atomicAdd(fogWork.x,sizeLocal);
+    barrier();
+    if (!work) return;
+    uint index = firstJob+rank;
+    if (index<jobCapacity()) fogJobs[FOG_STORAGE-1u-index] = uint(p.x)|(uint(p.y)<<16);
+}
+#elif defined(DT_SPARSE)
+void main() {
+    ivec2 size = imageSize(uOutput);
+    uint width = uint((size.x+7)/8);
+    // 列表放不下时整帧按原始分组重算，未写入列表的任务也有覆盖。
+    bool overflow = fogWork.x>jobCapacity();
+    uint count = overflow ? width*uint((size.y+7)/8)*64u : fogWork.x;
+    uint begin = gl_WorkGroupID.x*64u+gl_LocalInvocationIndex;
+    for (uint i=begin; i<count; i+=gl_NumWorkGroups.x*64u) {
+        ivec2 p;
+        if (overflow) {
+            uint group = i>>6;
+            p = ivec2(uvec2(group%width,group/width)*8u+gl_LocalInvocationID.xy);
+        } else {
+            uint index = FOG_STORAGE-1u-i;
+            uint coord = fogRows[index>>2][index&3u];
+            p = ivec2(coord&65535u,coord>>16);
+        }
+        resolve(p,size);
+    }
+}
+#else
+void main() {
+    resolve(ivec2(gl_GlobalInvocationID.xy),imageSize(uOutput));
+}
+#endif
