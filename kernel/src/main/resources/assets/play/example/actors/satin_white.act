@@ -1,0 +1,11 @@
+actor {
+    onStart {
+        setModel("SOUL")
+        setPosition(vec3(-2.1,0.0,2.05))
+        setScale(vec3(5.0,5.0,5.0))
+        setBasecolor(vec3(0.8,0.8,0.8))
+        setRoughness(0.35)
+        setMetalness(0.0)
+        setEmission(0.0)
+    }
+}

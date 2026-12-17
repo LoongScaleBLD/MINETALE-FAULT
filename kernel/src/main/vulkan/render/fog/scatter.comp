@@ -1,0 +1,22 @@
+#version 450
+#include "direct.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+
+void main() {
+    ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 grid = imageSize(uOutput);
+    if (any(greaterThanEqual(cell,grid))) return;
+    vec2 uv = (vec2(cell)+0.5)/vec2(grid);
+    ivec2 size = textureSize(uLinearDepth,0);
+    ivec2 samplePixel = min(ivec2((vec2(cell)+0.5)*(vec2(size)/vec2(grid))),size-1);
+    float depth = texelFetch(uLinearDepth,samplePixel,0).r;
+    // 用表面实际覆盖的像素中心发射视线，否则半像素偏移会让遮挡体背面出现漏光
+    if (depth>0.0) uv = (vec2(samplePixel)+0.5)/vec2(size);
+    else {
+        // 天空没有表面深度约束。首尾两条视线落在画幅边缘，避免边外重复取值压平细光束。
+        vec2 inset = 0.5/vec2(size);
+        uv = mix(uv,inset,bvec2(cell.x==0 && grid.x>2,cell.y==0 && grid.y>2));
+        uv = mix(uv,1.0-inset,bvec2(cell.x==grid.x-1 && grid.x>2,cell.y==grid.y-1 && grid.y>2));
+    }
+    imageStore(uOutput,cell,vec4(scatter(uv,depth,1.0),depth));
+}

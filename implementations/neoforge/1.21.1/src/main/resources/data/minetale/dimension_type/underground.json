@@ -1,0 +1,20 @@
+{
+  "ambient_light": 0.1,
+  "bed_works": false,
+  "coordinate_scale": 1.0,
+  "fixed_time": 0,
+  "effects": "minetale:underground",
+  "has_ceiling": true,
+  "has_raids": false,
+  "has_skylight": false,
+  "height": 384,
+  "infiniburn": "#minecraft:infiniburn_overworld",
+  "logical_height": 384,
+  "min_y": -128,
+  "monster_spawn_block_light_limit": 0,
+  "monster_spawn_light_level": 7,
+  "natural": false,
+  "piglin_safe": false,
+  "respawn_anchor_works": false,
+  "ultrawarm": false
+}

@@ -1,0 +1,143 @@
+#version 450
+layout(push_constant) uniform Parameters { ivec2 uShadowGrid; };
+#define DT_BUILD_RAY_BOUNDS
+
+// === 反射射线束与 BVH 求交 ===
+#ifndef DT_BEAM_GLSL
+#define DT_BEAM_GLSL
+
+#include "../data/bvh.glsl"
+#include "../data/actor.glsl"
+#include "../data/model.glsl"
+#include "../../lib/aabb.glsl"
+#include "../../lib/intersection.glsl"
+
+// t >= 0 时，射线束包含于 center(t) ± (error + spread * t)
+// 变换时保留射线参数，以矩阵绝对值传播误差和方向范围
+struct Beam {
+    Ray center;
+    vec3 spread;
+    vec3 error;
+};
+
+const float GUARD = 0.00002;
+
+Beam transformBeam(Beam beam, mat4 inverseMatrix) {
+    mat3 extent = mat3(abs(inverseMatrix[0].xyz),
+                       abs(inverseMatrix[1].xyz),
+                       abs(inverseMatrix[2].xyz));
+    Ray center = transformRay(beam.center, inverseMatrix);
+    vec3 error = extent * beam.error
+        + GUARD * (abs(center.origin) + abs(inverseMatrix[3].xyz));
+    return Beam(center, extent * beam.spread, error);
+}
+
+float maxAbs(vec3 v) {
+    return max(abs(v.x), max(abs(v.y), abs(v.z)));
+}
+
+bool overlaps(Beam beam, BVHNode node, vec3 padding, float limit) {
+    float enter, leave;
+    return intersectAABB(beam.center, node.lower - padding, node.upper.xyz + padding,
+                         limit, enter, leave);
+}
+
+// 首跳反射只需要排除整束射线均不可能命中的 Box
+bool testBeamBox(Beam model, int index, float limit) {
+    Beam box = transformBeam(model, inverses[getActorCount()+index]);
+    vec3 halfSize = boxes[index].halfSize.xyz;
+    int mask = boxes[index].flags.x;
+    bool flipped = inverted(boxes[index]);
+    vec3 low = box.center.direction - box.spread;
+    vec3 high = box.center.direction + box.spread;
+    vec3 pad = box.error + GUARD * halfSize;
+
+    for (int face = 0; face < 6; face++) {
+        if ((mask & (1 << face)) == 0) continue;
+        int axis = face >> 1;
+        float side = (face & 1) == 0 ? 1.0 : -1.0;
+        float delta = side * box.center.origin[axis] - halfSize[axis];
+        float speed = -side * box.center.direction[axis];
+        if (flipped) {
+            delta = -delta;
+            speed = -speed;
+        }
+
+        float fastest = speed + box.spread[axis];
+        if (delta < -pad[axis] || fastest <= 0.0) continue;
+        float start = max(0.0, delta - pad[axis]) / fastest;
+        if (start >= limit) continue;
+
+        float slowest = speed - box.spread[axis];
+        float back = slowest > 0.0 ? (delta + pad[axis]) / slowest : AABB_INF;
+        float end = min(limit, back);
+        vec3 lower = box.center.origin + min(low * start, low * end);
+        vec3 upper = box.center.origin + max(high * start, high * end);
+        if (any(greaterThan(lower, halfSize + pad))
+         || any(lessThan(upper, -halfSize - pad))) continue;
+        return true;
+    }
+    return false;
+}
+
+bool traceBeam(Beam world) {
+    int nodeIndex = getBVHRoot();
+    while (nodeIndex >= 0) {
+        BVHNode node = bvhNodes[nodeIndex];
+        nodeIndex = node.escape;
+        vec3 origin = world.center.origin;
+        vec3 farCorner = max(abs(node.lower - origin), abs(node.upper.xyz - origin)) + world.error;
+        float farDepth = 2.0 * maxAbs(farCorner);
+        vec3 pad = world.error + world.spread * farDepth;
+        if (!overlaps(world, node, pad, farDepth)) continue;
+        if (!isLeaf(node)) {
+            nodeIndex = node.links.x;
+            continue;
+        }
+
+        Beam model = transformBeam(world, inverses[node.links.w]);
+        if (testBeamBox(model, node.links.z, farDepth)) return true;
+    }
+    return false;
+}
+
+#endif
+#include "../surface_shading/ray_bias.glsl"
+#include "../data/reflection_bounds.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 1) uniform sampler2D uAlbedo;
+layout(set = 1, binding = 2) uniform sampler2D uNormal;
+layout(set = 1, binding = 4) uniform sampler2D uLinearDepth;
+layout(set = 1, binding = 7) uniform sampler2D uGeometryNormal;
+
+void main() {
+    ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = textureSize(uAlbedo, 0);
+    if (any(greaterThanEqual(tile * REFLECTION_TILE, size))) return;
+    int base = reflectionIndex(tile, size);
+    writeBound(base, REFLECTION_DIRECTION_Z_SPREAD, vec2(0.0));
+    ivec2 pixel = min(tile * REFLECTION_TILE + REFLECTION_TILE / 2, size - 1);
+    float depth = texelFetch(uLinearDepth, pixel, 0).r;
+    if (degenerate != 0 || depth <= 0.0 || texelFetch(uAlbedo, pixel, 0).a >= 0.65) return;
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    vec3 view = reconstructViewPosition(uv, depth);
+    vec3 N = normalize(texelFetch(uNormal, pixel, 0).xyz);
+    vec3 Ng = normalize(texelFetch(uGeometryNormal, pixel, 0).xyz);
+    float scale = max(length(view), maxAbs(uCameraPosition.xyz));
+    vec3 origin = offsetRayOrigin(viewToWorld(view), Ng, scale);
+    vec3 direction = reflectionDirection(viewDirection(view), N, Ng);
+
+    // 以像素足迹估算容差。主查询会逐像素验证起点和方向是否确实落入范围
+    float spread = 2.0 * REFLECTION_TILE / (float(size.y) * abs(uProjection[1][1]));
+    float radius = spread * (isPerspective() ? depth : 1.0);
+    Beam beam = Beam(Ray(origin, direction, 0.0), vec3(spread + GUARD),
+                     vec3(radius) + GUARD * abs(origin));
+    if (traceBeam(beam)) return;
+
+    writeBound(base, REFLECTION_ORIGIN_XY, origin.xy);
+    writeBound(base, REFLECTION_ORIGIN_Z_RADIUS, vec2(origin.z, radius));
+    writeBound(base, REFLECTION_DIRECTION_XY, direction.xy);
+    writeBound(base, REFLECTION_DIRECTION_Z_SPREAD, vec2(direction.z, spread));
+}

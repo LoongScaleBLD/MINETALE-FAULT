@@ -1,0 +1,11 @@
+actor {
+    onStart {
+        setModel("SOUL")
+        setPosition(vec3(0.75, 0.35, 0.0))
+        setScale(vec3(1.5, 1.5, 1.5))
+    }
+
+    onStep {
+        move(pushOffset)
+    }
+}

@@ -1,0 +1,41 @@
+actor {
+    vec3 home = vec3(-0.75, 0.35, 0.0)
+    double baseScale = 2.4
+    double jumpStep
+    boolean latched
+    double progress
+    double arc
+    double size
+
+    onStart {
+        setModel("SOUL")
+        setPosition(home)
+        setScale(vec3(baseScale, baseScale, baseScale))
+    }
+
+    onStep {
+        if (jumpStep == 0.0) {
+            if (isColliding("soul")) {
+                if (!latched) {
+                    latched = true
+                    jumpStep = 1.0
+                }
+            } else {
+                latched = false
+            }
+        }
+
+        if (jumpStep > 0.0) {
+            progress = jumpStep / 40.0
+            arc = 4.0 * progress * (1.0 - progress)
+            size = baseScale + 1.4 * arc * arc
+            setScale(vec3(size, size, size))
+            setPosition(vec3(x(home), y(home), z(home) + 0.7 * arc))
+            if (jumpStep == 40.0) {
+                jumpStep = 0.0
+            } else {
+                jumpStep = jumpStep + 1.0
+            }
+        }
+    }
+}

@@ -1,0 +1,9 @@
+{
+  "block.minetale.frigid_rock": "冷岩",
+  "block.minetale.geo_rock": "地岩",
+  "block.minetale.snowdin_spruce_leave": "雪町云杉叶",
+  "commands.minetale.internal_block": "不希望你获取这个方块...",
+  "commands.minetale.internal_item": "不希望你获取这个物品...",
+  "item.minetale.soul": "§l§4 灵魂",
+  "itemGroup.minetale.main": "地底传说: 错构"
+}

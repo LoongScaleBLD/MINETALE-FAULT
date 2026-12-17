@@ -1,0 +1,300 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#ifdef DT_COARSE
+#define DT_BUILD_RAY_BOUNDS
+#endif
+layout(push_constant) uniform Parameters {
+    ivec2 uShadowGrid;
+    float uStride;
+    int uRadiositySize;
+#ifdef DT_DTAA
+    bool uFogEnabled;
+    float uExposure;
+#endif
+};
+
+// 灯表索引使用 gl_WorkGroupSize，必须在展开 lighting.glsl 前声明
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "../../lib/camera.glsl"
+#include "lighting.glsl"
+#include "../radiosity/radiosity.glsl"
+#include "../data/reflection_bounds.glsl"
+
+layout(rgba16f, set = 1, binding = 16) uniform writeonly image2D uHDR;
+layout(set = 0, binding = 8) uniform sampler2D uAtlas;
+layout(set = 0, binding = 9) uniform sampler2D uNormalAtlas;
+layout(set = 0, binding = 10) uniform sampler2D uPBRAtlas;
+#include "hit_surface.glsl"
+
+layout(set = 1, binding = 1) uniform sampler2D uAlbedo;
+layout(set = 1, binding = 2) uniform sampler2D uNormal;
+layout(set = 1, binding = 4) uniform sampler2D uLinearDepth;
+layout(set = 1, binding = 7) uniform sampler2D uGeometryNormal;
+layout(set = 1, binding = 8) uniform sampler2D uReflection;
+
+#ifdef DT_DTAA
+#include "../output/fog.glsl"
+#include "../output/color.glsl"
+#endif
+#ifdef DT_MIRROR
+#include "../dtaa/project.glsl"
+layout(set=1,binding=5) uniform usampler2D uFaceEdges;
+#ifdef DT_NATIVE
+// 原分辨率的接收面可以直接查 G-Buffer。最高位标记可按平面重建的有效射线，未命中也参与。
+const uint PLANAR_RAY = 0x80000000u;
+#else
+// 接收面低 29 位为面号。最高位表示实际像素采样，另两位记录 2×2 内相对右上角的偏移。
+const uint ORIGINAL_SAMPLE = 0x80000000u;
+const uint RECEIVER_ID = FACE_MASK >> 2;
+#endif
+#ifdef DT_PRIMARY
+layout(set=1,binding=6) uniform usampler2D uReflectionFace;
+#include "../dtaa/reflection.glsl"
+#elif defined(DT_NATIVE)
+layout(r32ui,set=1,binding=17) uniform writeonly uimage2D uReflectionFace;
+#else
+layout(rg32ui,set=1,binding=17) uniform writeonly uimage2D uReflectionFace;
+#endif
+#endif
+
+const float MIN_REFLECTION = 0.005;
+#include "../../lib/reflection_miss.glsl"
+
+#if defined(DT_REFLECTION) && !defined(DT_DTAA)
+// 非解析路径沿用接收面深度和法线加权。
+vec3 interpolateReflection(ivec2 pixel, float depth, vec3 normal) {
+    ivec2 size = textureSize(uReflection,0);
+    vec2 p = vec2(pixel)/uStride - 0.5;
+    ivec2 base = ivec2(floor(p));
+    vec2 f = fract(p);
+    ivec2 limit = textureSize(uGeometryNormal,0)-1;
+#ifdef DT_FILTERED_REFLECTION
+    ivec2 a = min(ivec2(floor((vec2(base)+0.5)*uStride)),limit);
+    ivec2 b = min(ivec2(floor((vec2(base)+1.5)*uStride)),limit);
+    f = clamp(vec2(pixel-a)/vec2(max(b-a,ivec2(1))),0.0,1.0);
+#endif
+    vec3 sum = vec3(0);
+    float total = 0.0;
+    for (int i=0; i<4; ++i) {
+        ivec2 corner = ivec2(i&1,i>>1);
+        ivec2 q = clamp(base+corner,ivec2(0),size-1);
+        vec4 tap = texelFetch(uReflection,q,0);
+        if (tap.a <= 0.0) continue;
+        vec2 w = mix(1.0-f,f,vec2(corner));
+        float delta = abs(tap.a-depth)/max(depth,0.0001);
+        float weight = w.x*w.y*(1.0-smoothstep(0.02,0.1,delta));
+        ivec2 source = min(ivec2((vec2(q)+0.5)*uStride),limit);
+        weight *= smoothstep(0.8,0.98,dot(normal,texelFetch(uGeometryNormal,source,0).xyz));
+        sum += weight*tap.rgb;
+        total += weight;
+    }
+    return sum/max(total,0.00001);
+}
+#endif
+
+#ifdef DT_COARSE
+#include "../dtaa/blocks.glsl"
+#else
+void main() {
+#ifdef DT_QUEUED
+    // 每四个线程对应同一块。两行间接命令覆盖 4K 的全部块，不超出单维组数限制
+    uint lane = gl_LocalInvocationIndex;
+    uint block = (gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x)*16u+(lane>>2);
+    if (block >= tileCount) return;
+    uint xy = tileXY[block];
+    ivec2 dst = ivec2(xy & 65535u,xy>>16)+ivec2(lane&1u,(lane>>1)&1u)-1;
+    if (any(lessThan(dst,ivec2(0)))) return;
+#else
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+#endif
+    if (any(greaterThanEqual(dst,imageSize(uHDR)))) return;
+    ivec2 size = textureSize(uAlbedo,0);
+#ifdef DT_PRIMARY
+    ivec2 pixel = dst;
+#else
+    ivec2 pixel = min(ivec2((vec2(dst)+0.5)*uStride),size-1);
+#ifdef DT_MIRROR
+#ifdef DT_NATIVE
+    bool skip = texelFetch(uAlbedo,pixel,0).a >= 0.65;
+#else
+    uint positionBits = 0u;
+    bool continuous = true;
+    bool skip;
+    if (uStride == 2.0) {
+        // 四个像素共用一条反射射线。交界处优先覆盖占比高、反射清晰的面。
+        vec2 uvBlock = vec2(dst*2+1)/vec2(size);
+        uvec4 ids = textureGather(uFaceEdges,uvBlock,0).wzxy & FACE_MASK;
+        continuous = ids == ids.wwww;
+        if (continuous) {
+            skip = ids.x == 0u || texelFetch(uAlbedo,pixel,0).a >= 0.65;
+        } else {
+            vec4 roughness = textureGather(uAlbedo,uvBlock,3).wzxy;
+            vec4 support = vec4(equal(ids,ids.xxxx)) + vec4(equal(ids,ids.yyyy))
+                         + vec4(equal(ids,ids.zzzz)) + vec4(equal(ids,ids.wwww));
+            vec4 score = vec4(notEqual(ids,uvec4(0))) * support * (1.0-smoothstep(0.15,0.65,roughness));
+            uint k = 3u;
+            if (score[k] < score.z) k = 2u;
+            if (score[k] < score.y) k = 1u;
+            if (score[k] < score.x) k = 0u;
+            pixel = min(dst*2+ivec2(k&1u,k>>1),size-1);
+            positionBits = (3u-k)<<29;
+            skip = score[k] == 0.0;
+        }
+    } else {
+        skip = texelFetch(uAlbedo,pixel,0).a >= 0.65;
+    }
+#endif
+    // 与 reflectionWeight 的粗糙度上限一致。未发射和未命中须保留不同的有效标记。
+    if (skip) {
+        imageStore(uReflectionFace,dst,uvec4(0));
+        imageStore(uHDR,dst,vec4(0));
+        return;
+    }
+#endif
+#endif
+    float depth = texelFetch(uLinearDepth,pixel,0).r;
+    vec2 uv = (vec2(pixel)+0.5)/vec2(size);
+    if (depth <= 0.0) {
+#if defined(DT_MIRROR) && !defined(DT_PRIMARY)
+        imageStore(uReflectionFace,dst,uvec4(0));
+#endif
+#ifdef DT_DTAA
+        if (uFogEnabled) {
+            vec4 fog = fogAtPixel(pixel);
+            float opacity = fog.a;
+            vec3 color = toneMap(fog.rgb/max(opacity,1e-8),uExposure);
+            imageStore(uHDR,dst,vec4(color*opacity,opacity));
+            return;
+        }
+#endif
+        imageStore(uHDR,dst,vec4(0));
+        return;
+    }
+
+    vec4 albedo = texelFetch(uAlbedo,pixel,0);
+    vec4 normal = texelFetch(uNormal,pixel,0);
+    vec4 geometric = texelFetch(uGeometryNormal,pixel,0);
+    Surface surface = Surface(albedo.rgb,albedo.a,normal.a,geometric.a);
+    vec3 N = normalize(normal.xyz);
+    vec3 Ng = normalize(geometric.xyz);
+    vec3 viewPosition = reconstructViewPosition(uv,depth);
+    vec3 P = viewToWorld(viewPosition);
+    vec3 V = viewDirection(viewPosition);
+    float errorScale = max(length(viewPosition),maxComponent(abs(uCameraPosition.xyz)));
+    mat2x3 footprint = mat2x3(0);
+
+#ifndef DT_PRIMARY
+    if (maxComponent(reflectionWeight(surface,N,V)) < MIN_REFLECTION) {
+#ifdef DT_MIRROR
+        imageStore(uReflectionFace,dst,uvec4(0));
+#endif
+        imageStore(uHDR,dst,vec4(0));
+        return;
+    }
+#ifdef DT_NATIVE
+    uint receiver = dot(N-Ng,N-Ng) < 1e-6 ? PLANAR_RAY : 0u;
+#elif defined(DT_MIRROR)
+    uint receiver = (texelFetch(uFaceEdges,pixel,0).x & FACE_MASK) >> 2;
+    bool planar = continuous && dot(N-Ng,N-Ng) < 1e-6;
+    if (planar && uStride == 2.0) {
+        // 四个像素在同一接收面上时，从它们的中心发射。沿相机射线重新求取面上位置
+        vec2 center = min(vec2(dst*2+1),vec2(size)-0.5);
+        vec3 candidate = reconstructViewPosition(center/vec2(size),depth);
+        vec3 nv = mat3(uView)*Ng;
+        float a = dot(nv,viewPosition), b = dot(nv,candidate);
+        planar = isPerspective() ? a*b > 0.0 : abs(nv.z) > 1e-7;
+        if (planar) {
+            if (isPerspective()) candidate *= a/b;
+            else candidate.z += (a-b)/nv.z;
+            viewPosition = candidate;
+            P = viewToWorld(candidate);
+            V = viewDirection(candidate);
+        }
+    }
+    if (!planar) receiver |= ORIGINAL_SAMPLE | positionBits;
+#endif
+    Ray ray = Ray(offsetRayOrigin(P,Ng,errorScale),reflectionDirection(V,N,Ng),0.000001);
+    RayHit hit = emptyHit(AABB_INF);
+    if (!reflectionMiss(ray,pixel)) hit = traceClosest(ray,AABB_INF,uAtlas,0.0);
+    if (!hasHit(hit)) {
+#ifdef DT_NATIVE
+        imageStore(uReflectionFace,dst,uvec4(receiver,0,0,0));
+#elif defined(DT_MIRROR)
+        imageStore(uReflectionFace,dst,uvec4(0,receiver,0,0));
+#endif
+        // 未命中的黑色参与插值，未发射的样本才把深度清零
+        imageStore(uHDR,dst,vec4(0,0,0,min(depth,65504.0)));
+        return;
+    }
+    Actor actor = actors[hit.actorIndex];
+    Model model = models[actor.model.x];
+#ifdef DT_OPAQUE_REFLECTION
+    hit.texel = atlasFetch(uAtlas,model.atlas,hit.uv,0);
+#endif
+#ifdef DT_MIRROR
+    uint instance = uint(actor.model.y+hit.boxIndex-model.geometry.x);
+    uint face = 1u + instance*6u + uint(hit.faceIndex);
+    uint key = (face<<2) | (model.atlas.zw == ivec2(1) ? 0u : texelParity(hit.uv*vec2(model.atlas.zw)));
+#ifdef DT_NATIVE
+    imageStore(uReflectionFace,dst,uvec4(receiver != 0u ? receiver | key : 0u,0,0,0));
+#else
+    imageStore(uReflectionFace,dst,uvec4(key,receiver,0,0));
+#endif
+    float unfolded = -viewPosition.z + hit.t*dot(V,transpose(mat3(uView))[2]);
+    footprint = receiverFootprint(hit.normal,-ray.direction,unfolded,size,Ng);
+#endif
+    P = rayPosition(ray,hit.t);
+    Ng = hit.normal;
+    V = -ray.direction;
+    errorScale = max(errorScale,max(hit.t,maxComponent(abs(ray.origin))));
+    surface = hitSurface(hit,actor,model.atlas,N);
+#elif defined(DT_DTAA)
+    footprint = receiverFootprint(Ng,V,depth,size,Ng);
+#endif
+
+#ifdef DT_AREA_LIGHTING
+#ifndef DT_PRIMARY
+    receiverBox = actor.model.y+hit.boxIndex-model.geometry.x;
+#elif defined(DT_MIRROR)
+    receiverBox = int(((texelFetch(uFaceEdges,pixel,0).x&FACE_MASK)>>2)-1u)/BOX_FACE_COUNT;
+#else
+    // 没有面号时，给光栅深度重建留出 1/256 像素的法向余量，避免极薄表面遮挡自身。
+    receiverOffset = (isPerspective() ? depth : 1.0)/(128.0*size.y*abs(uProjection[1][1]));
+#endif
+#endif
+    vec3 color = directLighting(surface,P,N,Ng,V,errorScale,uAtlas,footprint);
+#ifdef DT_REFLECTION
+    if (dot(Ng,V)>0.0) color += indirectLighting(surface,P,Ng,N,V,true);
+    vec3 weight = reflectionWeight(surface,N,V);
+    bool reflective = maxComponent(weight) >= MIN_REFLECTION;
+#else
+    if (dot(Ng,V)>0.0) color += indirectLighting(surface,P,Ng,N,V,false);
+#endif
+
+#ifdef DT_DTAA
+    // 在显示线性空间做面积积分，避免 HDR 高亮在色调映射前混合时吞没较暗的样本
+    if (uFogEnabled) {
+        vec4 fog = fogAtPixel(pixel);
+        color = color*(1.0-fog.a) + fog.rgb;
+#ifdef DT_REFLECTION
+        weight *= 1.0-fog.a;
+#endif
+    }
+#ifdef DT_MIRROR
+    if (reflective) color = mirrorColor(pixel,depth,Ng,P,N,color,weight);
+    else color = toneMap(color,uExposure);
+#else
+    color = toneMap(color,uExposure);
+#endif
+#elif defined(DT_REFLECTION)
+    if (reflective) color += weight*interpolateReflection(pixel,depth,Ng);
+#endif
+
+#ifdef DT_PRIMARY
+    float alpha = 1.0;
+#else
+    float alpha = min(depth,65504.0);
+#endif
+    imageStore(uHDR,dst,vec4(clamp(color,0.0,65504.0),alpha));
+}
+#endif

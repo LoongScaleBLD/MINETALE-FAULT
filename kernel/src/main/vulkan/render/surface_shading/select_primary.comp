@@ -1,0 +1,14 @@
+#version 450
+layout(push_constant) uniform Parameters { ivec3 uDispatch; layout(offset=16) ivec2 uShadowGrid; };
+#define DT_BUILD_RAY_BOUNDS
+#include "../data/shadow_bounds.glsl"
+#include "../data/world.glsl"
+#include "../data/light.glsl"
+layout(local_size_x = 1) in;
+void main() {
+    bool fallback = degenerate != 0 || volumeOverflow() || lightCount > uShadowGrid.y;
+    groups = fallback ? 0u : uint(uDispatch.x);
+    groupsY = uint(uDispatch.y);
+    groupsZ = 1u;
+    dispatch2.xyz = uvec3(fallback ? uDispatch.x : 0, uDispatch.y, 1);
+}

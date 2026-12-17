@@ -1,0 +1,69 @@
+#version 450
+layout(push_constant) uniform Parameters { int uGridSize; };
+#include "radiosity_cells.glsl"
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(rgba16f, set = 1, binding = 16) uniform writeonly image3D uIrradiance;
+
+vec4 lobe(ivec3 cell, int axis, float signOfDirection) {
+    int i = litBase(cell) + 2 * (2 * axis + int(signOfDirection < 0.0));
+    return vec4(unpackHalf2x16(components[i]), unpackHalf2x16(components[i+1]));
+}
+
+void main() {
+    int face = int(gl_GlobalInvocationID.z) / uGridSize;
+    int receiverAxis = face / 2;
+    int hemisphere = (face % 2 == 0) ? 1 : -1;
+    ivec3 receiver = ivec3(gl_GlobalInvocationID.xy, gl_GlobalInvocationID.z % uint(uGridSize));
+    vec4 incoming = 0.5 * lobe(receiver, receiverAxis, -float(hemisphere));
+    const int radius = 4;
+    ivec3 lo = max(-receiver, ivec3(-radius)), hi = min(uGridSize-1-receiver, ivec3(radius));
+    if (hemisphere > 0) lo[receiverAxis] = 1;
+    else hi[receiverAxis] = -1;
+    for (int z = lo.z; z <= hi.z; ++z)
+    for (int y = lo.y; y <= hi.y; ++y)
+    for (int x = lo.x; x <= hi.x; ++x) {
+        ivec3 delta = ivec3(x,y,z);
+        float d2 = dot(vec3(delta), vec3(delta));
+        if (d2 == 0.0 || d2 >= float(radius*radius)) continue;
+        vec3 L = vec3(delta) * inversesqrt(d2);
+        ivec3 source = receiver + delta;
+        // 面积与距离均以格长归一化，有限面近场的形状因子有界
+        vec4 outgoing = vec4(0);
+        for (int axis = 0; axis < 3; ++axis)
+            if (delta[axis] != 0) outgoing += abs(L[axis]) * lobe(source, axis, -L[axis]);
+        if (outgoing.a == 0.0) continue;
+        float factor = (1.0 - smoothstep(9.0, 16.0, d2)) / (3.141593 * d2 + 1.0);
+        // 跨格传输检查中点的双面覆盖率；亚格薄壁和斜向缝隙可能部分透光
+        if (d2 >= 4.0) factor *= 1.0 - coverage(receiver + ivec3(roundEven(vec3(delta)*0.5)), L);
+        incoming += outgoing * (abs(L[receiverAxis]) * factor);
+    }
+    // 远处以粗格代表一组面片，跨越局部邻域的光仍能到达接收点
+    int side = uGridSize / 4;
+    for (int z = 0; z < side; ++z)
+    for (int y = 0; y < side; ++y)
+    for (int x = 0; x < side; ++x) {
+        ivec3 block = ivec3(x,y,z);
+        vec3 delta = vec3(4*block - receiver) + 1.5;
+        if (float(hemisphere) * delta[receiverAxis] <= 0.0) continue;
+        float d2 = dot(delta,delta);
+        float farWeight = smoothstep(9.0, 16.0, d2);
+        if (farWeight == 0.0) continue;
+        vec3 L = delta * inversesqrt(d2);
+        vec4 outgoing = vec4(0);
+        for (int axis = 0; axis < 3; ++axis) {
+            int i = coarseBase(block) + 4*(2*axis + int(L[axis] > 0.0));
+            vec4 surfaceEnergy = uintBitsToFloat(uvec4(components[i],components[i+1],components[i+2],components[i+3]));
+            outgoing += abs(L[axis]) * surfaceEnergy / max(1.0, surfaceEnergy.a / 16.0);
+        }
+        if (outgoing.a == 0.0) continue;
+        float visibility = 1.0 - coverage(receiver + ivec3(roundEven(delta*0.5)), L);
+        if (d2 > 36.0) {
+            visibility *= 1.0 - coverage(receiver + ivec3(roundEven(delta*0.25)), L);
+            visibility *= 1.0 - coverage(receiver + ivec3(roundEven(delta*0.75)), L);
+        }
+        float factor = farWeight * visibility / (3.141593 * d2 + 16.0);
+        incoming += outgoing * (abs(L[receiverAxis]) * factor);
+    }
+    imageStore(uIrradiance, receiver + ivec3(0,0,face*uGridSize),
+               vec4(min(incoming.rgb / max(1.0, incoming.a), vec3(65504)), 1));
+}

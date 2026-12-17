@@ -1,0 +1,96 @@
+#version 450
+#include "../../lib/camera.glsl"
+#include "../data/light.glsl"
+#define DT_BUILD_RAY_BOUNDS
+#define DT_BUILD_LIGHT_TILES
+#define DT_LIGHT_TILES
+#include "../data/shadow_bounds.glsl"
+
+layout(set=1,binding=4) uniform sampler2D uLinearDepth;
+layout(set=1,binding=7) uniform sampler2D uGeometryNormal;
+layout(local_size_x=8,local_size_y=8) in;
+
+shared uint nearDepth, farDepth;
+shared uvec3 minNormal, maxNormal;
+shared uint candidates[4];
+
+// 在灯的局部坐标系包围可见深度范围的两个截面。平行光束的截面始终与灯面等大
+bool reachesTile(Light light, vec3 origin, vec3 direction, vec3 dx, vec3 dy,
+                 float nearZ, float farZ, float margin) {
+    vec3 p = lightLocal(light,origin);
+    vec3 d = lightLocal(light,direction);
+    vec3 width = abs(lightLocal(light,dx)) + abs(lightLocal(light,dy));
+    vec3 a = p + d*nearZ, b = p + d*farZ;
+    vec3 u = width*(isPerspective() ? nearZ : 1.0);
+    vec3 v = width*(isPerspective() ? farZ : 1.0);
+    vec3 hi = max(a+u,b+v)+margin;
+    if (hi.y <= 0.0) return false;
+    if (light.slope >= FULL_SPREAD) return true;
+    vec3 lo = min(a-u,b-v)-margin;
+    vec2 gap = max(max(lo.xz,-hi.xz)-0.5*light.positionRadius.w,vec2(0));
+    float radius = hi.y*light.slope;
+    return dot(gap,gap) <= radius*radius;
+}
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    if (lane == 0) {
+        nearDepth = 0x7f7fffffu;
+        farDepth = 0u;
+        minNormal = uvec3(0xffffffffu);
+        maxNormal = uvec3(0u);
+    }
+    if (lane < 4) candidates[lane] = 0u;
+    barrier();
+    ivec2 size = textureSize(uLinearDepth,0);
+    ivec2 tile = ivec2(gl_WorkGroupID.xy);
+    for (int j=lane; j<LIGHT_TILE_SIZE*LIGHT_TILE_SIZE; j+=64) {
+        ivec2 pixel = tile*LIGHT_TILE_SIZE + ivec2(j%LIGHT_TILE_SIZE,j/LIGHT_TILE_SIZE);
+        if (any(greaterThanEqual(pixel,size))) continue;
+        float z = texelFetch(uLinearDepth,pixel,0).r;
+        if (z <= 0.0) continue;
+        atomicMin(nearDepth,floatBitsToUint(z));
+        atomicMax(farDepth,floatBitsToUint(z));
+        // 将单位法线平移到正数范围，按无符号位序归约。
+        uvec3 n = floatBitsToUint(normalize(texelFetch(uGeometryNormal,pixel,0).xyz)+2.0);
+        for (int c=0; c<3; ++c) {
+            atomicMin(minNormal[c],n[c]);
+            atomicMax(maxNormal[c],n[c]);
+        }
+    }
+    barrier();
+    if (farDepth == 0u) return; // 主着色在读取灯表前跳过天空
+    float a = uintBitsToFloat(nearDepth), b = uintBitsToFloat(farDepth);
+    vec2 uv = (vec2(tile)+0.5)*LIGHT_TILE_SIZE/vec2(size);
+    vec3 v = reconstructViewPosition(uv,0.0);
+    mat3 view = transpose(mat3(uView));
+    vec3 eye = viewToWorld(v);
+    vec3 dir = view*(reconstructViewPosition(uv,1.0)-v);
+    vec2 halfSize = vec2(LIGHT_TILE_SIZE)/vec2(size)/abs(vec2(uProjection[0][0],uProjection[1][1]));
+    vec3 dx = view[0]*halfSize.x, dy = view[1]*halfSize.y;
+    vec3 extent = (abs(dx)+abs(dy))*(isPerspective() ? b : 1.0)+abs(dir)*(0.5*(b-a));
+    vec3 lo = uintBitsToFloat(minNormal)-2.0, hi = uintBitsToFloat(maxNormal)-2.0;
+    vec3 normal = 0.5*(lo+hi), error = 0.5*(hi-lo)+vec3(1e-5);
+    int layer = int(gl_WorkGroupID.z);
+    for (int k=lane; k<LIGHTS_PER_MASK; k+=64) {
+        int i = layer*LIGHTS_PER_MASK+k;
+        if (i >= lightCount) break;
+        Light light = lights[i];
+        vec3 p = eye-light.positionRadius.xyz;
+        float margin = 2e-5*(1.0+length(eye)+length(p)+b);
+        // 只有整块所有几何法线都背向完整灯面时才剔除，保留掠射和法线贴图边界
+        vec3 toLight = -p-dir*(0.5*(a+b));
+        float upper = dot(normal,toLight)+dot(error,abs(toLight))+dot(abs(normal)+error,extent+margin);
+        if (i >= pointLightEnd) {
+            if (upper + 0.7072*light.positionRadius.w <= 0.0) continue;
+            if (!reachesTile(light,p,dir,dx,dy,a,b,margin)) continue;
+        } else if (upper <= 0.0) continue;
+        atomicOr(candidates[k>>5],1u<<(k&31));
+    }
+    barrier();
+    if (lane == 0) {
+        int index = tile.x + int(gl_NumWorkGroups.x)*tile.y;
+        lightMasks[index*int(gl_NumWorkGroups.z)+layer] =
+                uvec4(candidates[0],candidates[1],candidates[2],candidates[3]);
+    }
+}

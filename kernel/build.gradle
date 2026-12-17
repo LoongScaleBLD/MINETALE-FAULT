@@ -1,0 +1,169 @@
+plugins {
+    id 'java-library'
+    id 'com.gradleup.shadow' version '9.2.2'
+    id 'antlr'
+}
+
+apply from: rootProject.file('kernel/gradle/mod-metadata.gradle')
+
+base {
+    archivesName = 'minetale-kernel'
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+repositories {
+    mavenCentral()
+}
+
+configurations {
+    embedded {
+        canBeConsumed = false
+        canBeResolved = true
+    }
+    compileOnly.extendsFrom embedded
+    runtimeClasspath.extendsFrom embedded
+}
+
+dependencies {
+    annotationProcessor project(':annotation-processor')
+    embedded 'org.greenrobot:eventbus-java:3.3.1'
+    api 'org.joml:joml:1.10.5'
+    embedded "com.badlogicgames.gdx:gdx:${gdx_version}"
+    compileOnlyApi "com.badlogicgames.gdx:gdx:${gdx_version}"
+    compileOnly 'org.slf4j:slf4j-api:2.0.20'
+
+    compileOnly 'org.lwjgl:lwjgl:3.3.3'
+    // Implementation提供 LWJGL 核心，原生 VMA 使用与Implementation一致的版本
+    embedded('org.lwjgl:lwjgl-vulkan:3.4.1') { transitive = false }
+    embedded('org.lwjgl:lwjgl-vma:3.3.3') { transitive = false }
+    ['windows', 'linux', 'linux-arm64'].each { platform ->
+        embedded("org.lwjgl:lwjgl-vma:3.3.3:natives-${platform}") { transitive = false }
+    }
+
+    embedded 'de.javagl:obj:0.4.0'
+
+    antlr 'org.antlr:antlr4:4.13.2'
+    embedded 'org.antlr:antlr4-runtime:4.13.2'
+
+    embedded 'org.eclipse.jdt:ecj:3.43.0'
+}
+
+sourceSets { shaderBuild }
+def shaderBuildJar = tasks.register('shaderBuildJar', Jar) {
+    archiveClassifier = 'shader-build'
+    from sourceSets.shaderBuild.output
+}
+configurations.create('shaderBuildElements') {
+    canBeResolved = false
+    canBeConsumed = true
+    outgoing.artifact(shaderBuildJar)
+}
+
+def os = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+def arch = System.getProperty('os.arch')
+def nativeOs = os.contains('win') ? 'windows' : os.contains('mac') ? 'macos' : 'linux'
+def nativeArch = arch == 'aarch64' ? '-arm64' : ''
+dependencies {
+    ['lwjgl', 'lwjgl-shaderc', 'lwjgl-spvc'].each { lib ->
+        shaderBuildImplementation "org.lwjgl:${lib}:3.3.3"
+        shaderBuildRuntimeOnly "org.lwjgl:${lib}:3.3.3:natives-${nativeOs}${nativeArch}"
+    }
+}
+def glsl = layout.projectDirectory.dir('src/main/vulkan')
+def spirv = layout.buildDirectory.dir('generated/vulkan')
+def buildShaders = tasks.register('buildShaders', JavaExec) {
+    classpath = sourceSets.shaderBuild.runtimeClasspath
+    mainClass = 'cn.jehorstudio.minetale.kernel.engine.render.vk.ShaderBuild'
+    inputs.dir(glsl).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.dir(spirv)
+    args glsl.asFile, spirv.get().asFile
+}
+
+tasks.named('jar') {
+    archiveClassifier = 'thin'
+}
+
+def buildingRoot = layout.projectDirectory.dir('src/main/resources/assets/building')
+def buildingFiles = fileTree(buildingRoot) { include '**/*.nbt' }
+def buildingIndex = layout.buildDirectory.file('generated/building-resources/assets/building/templates.index')
+def generateBuildingIndex = tasks.register('generateBuildingIndex') {
+    inputs.files(buildingFiles).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.file(buildingIndex)
+    doLast {
+        def paths = buildingFiles.files.collect {
+            'assets/building/' + buildingRoot.asFile.toPath().relativize(it.toPath()).toString().replace('\\', '/')
+        }.sort()
+        def output = buildingIndex.get().asFile
+        output.parentFile.mkdirs()
+        output.setText(paths.isEmpty() ? '' : paths.join('\n') + '\n', 'UTF-8')
+    }
+}
+
+tasks.named('processResources') {
+    from(buildShaders) { into 'assets/dt_engine/vulkan' }
+    from(generateBuildingIndex) { into 'assets/building' }
+    from(rootProject.layout.projectDirectory) {
+        include 'LICENSE.md', 'ASSET_NOTICES.md', 'THIRD_PARTY_NOTICES.md', 'LICENSES/**'
+    }
+}
+
+sourceSets {
+    replay {
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+}
+configurations.replayImplementation.extendsFrom(configurations.embedded, configurations.api)
+dependencies {
+    replayImplementation 'org.lwjgl:lwjgl:3.3.3'
+    replayRuntimeOnly "org.lwjgl:lwjgl:3.3.3:natives-${nativeOs}${nativeArch}"
+    replayImplementation 'org.slf4j:slf4j-api:2.0.20'
+}
+tasks.register('stageReplay', Sync) {
+    from(sourceSets.replay.output)
+    into(layout.buildDirectory.dir('dt-replay'))
+    into('lib') {
+        from(tasks.named('jar'), configurations.replayRuntimeClasspath)
+    }
+}
+
+tasks.named('shadowJar') {
+    exclude 'module-info.class', 'META-INF/versions/*/module-info.class'
+    archiveClassifier = ''
+    configurations = [project.configurations.embedded]
+    relocate 'org.greenrobot.eventbus', 'cn.jehorstudio.minetale.kernel.internal.thirdparty.eventbus'
+    relocate 'com.badlogic.gdx', 'cn.jehorstudio.minetale.kernel.internal.thirdparty.gdx'
+    relocate 'org.antlr.v4.runtime', 'cn.jehorstudio.minetale.kernel.internal.thirdparty.antlr'
+    relocate 'org.eclipse.jdt', 'cn.jehorstudio.minetale.kernel.internal.thirdparty.jdt'
+    relocate 'de.javagl.obj', 'cn.jehorstudio.minetale.kernel.internal.thirdparty.obj'
+    exclude 'META-INF/services/javax.tools.JavaCompiler'
+}
+
+tasks.named('generateGrammarSource') {
+    arguments += [
+            '-visitor',
+            '-no-listener',
+            '-package',
+            'cn.jehorstudio.minetale.kernel.battle.act.parser'
+    ]
+}
+
+['apiElements', 'runtimeElements'].each { name ->
+    configurations.named(name) {
+        outgoing.artifacts.clear()
+        outgoing.variants.clear()
+        outgoing.artifact(tasks.named('shadowJar'))
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.incremental = false
+}
+
+configurations.create('actAnalysisElements') {
+    canBeResolved = false
+    canBeConsumed = true
+    outgoing.artifact(tasks.named('jar'))
+}

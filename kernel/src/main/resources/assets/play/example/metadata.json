@@ -1,0 +1,9 @@
+{
+  "formatVersion": 1,
+  "version": "1.0.0",
+  "name": "DT GGX Material Showcase",
+  "authors": [
+    "LoongScaleBLD"
+  ],
+  "description": "15 SOUL materials, 4 animated point lights, HDR and emission tests."
+}

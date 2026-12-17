@@ -1,0 +1,90 @@
+#version 450
+#define DT_BUILD_WORLD
+#include "../data/world.glsl"
+#include "../data/actor.glsl"
+#include "../data/model.glsl"
+#include "../data/box.glsl"
+#include "../../lib/aabb.glsl"
+layout(local_size_x=128) in;
+layout(push_constant) uniform Params { int count; int boxCount; int reduce; };
+const int GROUP_SIZE=128;
+shared vec3 sharedLower[GROUP_SIZE], sharedUpper[GROUP_SIZE];
+mat4 safeInverse(mat4 transform) {
+
+    float d = determinant(mat3(transform));
+
+    if (d == 0.0 || isnan(d) || isinf(d)) {
+        return mat4(0.0);
+    }
+
+    mat4 result = inverse(transform);
+
+    for (int i = 0; i < 4; i++) {
+
+        if (any(isnan(result[i]))
+        || any(isinf(result[i]))) {
+
+            return mat4(0.0);
+        }
+    }
+
+    result[3][3] = 1.0;
+
+    return result;
+}
+
+AABB reduceBounds(int lane, AABB bounds) {
+    sharedLower[lane] = bounds.lower;
+    sharedUpper[lane] = bounds.upper;
+    barrier();
+    for (int step=GROUP_SIZE/2; step>0; step>>=1) {
+        if (lane < step) {
+            sharedLower[lane] = min(sharedLower[lane], sharedLower[lane+step]);
+            sharedUpper[lane] = max(sharedUpper[lane], sharedUpper[lane+step]);
+        }
+        barrier();
+    }
+    return AABB(sharedLower[0], sharedUpper[0]);
+}
+void main() {
+    int i=int(gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*128u);
+    if (reduce != 0) {
+        AABB bounds=AABB(vec3(AABB_INF),vec3(-AABB_INF));
+        for(int k=i;k<count;k+=128) {
+            bounds.lower=min(bounds.lower,worldBoxes[k].lower);
+            bounds.upper=max(bounds.upper,worldBoxes[k].upper);
+        }
+        bounds=reduceBounds(i,bounds);
+        if(i==0) {
+            worldLower=count==0 ? vec3(0) : bounds.lower;
+            worldUpper=count==0 ? vec3(0) : bounds.upper;
+            worldCount=count;
+        }
+        return;
+    }
+    // 模型可由不相邻的 Actor 共享，逆矩阵按唯一索引写入
+    if(i<boxCount) {
+        mat4 inv=safeInverse(boxes[i].transform);
+        inverses[getActorCount()+i]=inv;
+        if(!validInverse(inv)) atomicOr(degenerate,1u);
+    }
+    if(i<getActorCount()) {
+        mat4 inv=safeInverse(actors[i].transform);
+        inverses[i]=inv;
+        if(!validInverse(inv)) atomicOr(degenerate,1u);
+    }
+    if(i>=count) return;
+    int lo = 0, hi = getActorCount();
+    while (hi - lo > 1) {
+        int mid = (lo + hi) / 2;
+        if (actors[mid].model.y <= i) lo = mid;
+        else hi = mid;
+    }
+    Actor actor = actors[lo];
+    int local = i - actor.model.y;
+    int id = models[actor.model.x].geometry.x + local;
+    Box box = boxes[id];
+    vec3 h=box.halfSize.xyz;
+    AABB bounds=transformAABB(AABB(-h,h),boxTransform(actor.transform,box.transform));
+    worldBoxes[i]=WorldBox(bounds.lower,id,bounds.upper,lo);
+}

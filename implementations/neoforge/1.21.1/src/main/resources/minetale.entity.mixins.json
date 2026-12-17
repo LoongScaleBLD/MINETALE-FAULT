@@ -1,0 +1,11 @@
+{
+  "required": true,
+  "package": "cn.jehorstudio.minetale.mixin.entity",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "EntitySelectorMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

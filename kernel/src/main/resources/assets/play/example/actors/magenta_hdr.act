@@ -1,0 +1,34 @@
+light {
+    double progress = 0.0
+    double direction = 0.007
+    boolean enabled = true
+    onStart {
+        setType("spot")
+        setColor(vec3(2.5,0.06,1.1))
+        setIntensity(2.0)
+        setRadius(20.0)
+        setPosition(vec3(2.8,-2.4,2.05))
+    }
+    onStep {
+        progress = progress + direction
+        if (progress >= 1.0) {
+            progress = 1.0
+            direction = 0.0 - 0.007
+        }
+        if (progress <= 0.0) {
+            progress = 0.0
+            direction = 0.007
+        }
+        setPosition(lerp(vec3(2.8,-2.4,2.05),vec3(2.8,-2.4,-2.05),progress))
+        if (enabled) {
+            setIntensity(2.0 + 5.0 * progress)
+        }
+    }
+    onReceive("lights_off") {
+        enabled = false
+        setIntensity(0.0)
+    }
+    onReceive("lights_on") {
+        enabled = true
+    }
+}

@@ -1,0 +1,11 @@
+{
+  "automatic_culling": false,
+  "flip_v": true,
+  "loader": "neoforge:obj",
+  "model": "minetale:models/obj/soul.obj",
+  "mtl_override": "minetale:models/obj/soul.mtl",
+  "textures": {
+    "particle": "minetale:obj/soul",
+    "texture0": "minetale:obj/soul"
+  }
+}

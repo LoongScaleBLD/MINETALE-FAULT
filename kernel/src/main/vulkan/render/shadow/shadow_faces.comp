@@ -1,0 +1,175 @@
+#version 450
+layout(push_constant) uniform Parameters { ivec2 uShadowGrid; };
+#include "../data/light.glsl"
+#include "../data/model.glsl"
+#include "../data/actor.glsl"
+#include "../data/world.glsl"
+#include "../../lib/box_geometry.glsl"
+layout(local_size_x = 64) in;
+#define DT_BUILD_RAY_BOUNDS
+#include "../data/shadow_bounds.glsl"
+#include "area_projection.glsl"
+
+shared uint volumeCount, projectionCount, volumeStart, projectionStart;
+void main() {
+    int light = int(gl_WorkGroupID.y);
+    if ((degenerate != 0 && lights[light].type != LIGHT_AREA) || lights[light].colorIntensity.w <= 0.0) return;
+    vec3 origin = lights[light].positionRadius.xyz;
+    int lane = int(gl_LocalInvocationIndex);
+    const uint TILE = 16u;
+    int group = int(gl_WorkGroupID.z * gl_NumWorkGroups.x + gl_WorkGroupID.x);
+    int start = group * int(gl_WorkGroupSize.x);
+    int faces = worldCount * BOX_FACE_COUNT;
+    if (start >= faces) return;
+
+    // 组内先统计，再分别一次性申请连续的阴影体和投影任务区间。
+    if (lane == 0) {
+        volumeCount = 0u;
+        projectionCount = 0u;
+    }
+    barrier();
+    // 末组多余线程只读最后一个面，参与屏障但不申请空间。
+    int job = min(start + lane, faces - 1);
+    ivec2 owner = ivec2(worldBoxes[job / BOX_FACE_COUNT].box,worldBoxes[job / BOX_FACE_COUNT].actor);
+    int index = owner.x;
+    int actor = owner.y;
+    int model = actors[actor].model.x;
+    ivec4 geometry = models[model].geometry;
+    Box box = boxes[index];
+    mat4 m = actors[actor].transform * box.transform;
+    vec3 center = m[3].xyz - origin;
+    mat3 linear = mat3(m);
+    bool reversed = boxFaceReversed(box, linear);
+    int k = job % BOX_FACE_COUNT;
+
+    vec3 C = center + linear * boxFaceCenter(box, k);
+    vec3 U = linear * boxFaceU(box, k);
+    vec3 V = linear * boxFaceV(box, k);
+    Light lamp = lights[light];
+    bool area = lamp.type == LIGHT_AREA;
+    if (area) {
+        C = lightLocal(lamp, C);
+        U = lightLocal(lamp, U);
+        V = lightLocal(lamp, V);
+    }
+    vec3 n = cross(U, V);
+    float det = dot(n, C);
+    float r = 0.5*lamp.positionRadius.w;
+    float support = area ? r*(abs(n.x)+abs(n.z)) : 0.0;
+    bool valid = start + lane == job && faceVisible(box, k) && (reversed ? det : -det) > -support;
+    if (area && C.y+abs(U.y)+abs(V.y) <= 0.0) valid = false;
+    bool solid = area && box.flags.z == 63 && !inverted(box)
+                 && all(greaterThan(box.halfSize.xyz,vec3(0)))
+                 && (degenerate == 0u || (validInverse(inverses[actor]) && validInverse(inverses[getActorCount()+index])));
+    mat3 axes;
+    vec3 E = abs(U)+abs(V);
+    if (solid) {
+        C = lightLocal(lamp,center);
+        axes = mat3(lightLocal(lamp,linear[0])*box.halfSize.x,
+                    lightLocal(lamp,linear[1])*box.halfSize.y,
+                    lightLocal(lamp,linear[2])*box.halfSize.z);
+        E = abs(axes[0])+abs(axes[1])+abs(axes[2]);
+        valid = start+lane == job && k == 0 && C.y+E.y > 0.0;
+    }
+    uint q = 0u;
+    uint rects[SHADOW_CUBE_FACES];
+    uint tasks = 0u;
+    uint first = 0u;
+    vec4 limits, diagonal;
+    if (valid) {
+        q = atomicAdd(volumeCount, area ? 2u : 1u);
+        E += 0.00002 * (abs(C) + abs(origin) + 1.0);
+        if (area) {
+            limits = areaLimits(C-E,C+E,r);
+            diagonal = vec4(1e30,1e30,-1e30,-1e30);
+            if (C.y-E.y > 0.0) {
+                limits = diagonal;
+                vec3 A = solid ? axes[0] : U, B = solid ? axes[1] : V, D = solid ? axes[2] : vec3(0);
+                vec3 eps = 0.00002 * (abs(C)+abs(origin)+1.0);
+                for (int corner=0; corner<(solid ? 8 : 4); ++corner) {
+                    vec3 pt = C + ((corner&1)!=0 ? A : -A) + ((corner&2)!=0 ? B : -B) + ((corner&4)!=0 ? D : -D);
+                    vec3 dc = vec3(pt.x+pt.z,pt.y,pt.x-pt.z);
+                    limits = unionLimits(limits,areaLimits(pt-eps,pt+eps,r));
+                    diagonal = unionLimits(diagonal,areaLimits(dc-2.0*eps,dc+2.0*eps,2.0*r));
+                }
+            } else {
+                diagonal = vec4(-1e30,-1e30,1e30,1e30);
+            }
+            uvec4 rect = areaBounds(limits);
+            uvec2 tiles = (rect.zw - rect.xy) / TILE + 1u;
+            tasks = tiles.x * tiles.y;
+            rects[0] = rect.x | (rect.y << 8) | (rect.z << 16) | (rect.w << 24);
+        } else {
+            for (int face = 0; face < SHADOW_CUBE_FACES; ++face) {
+                // 格坐标各占一字节，四字节全 1 表示该方向无投影
+                rects[face] = 0xffffffffu;
+                int axis = face >> 1;
+                float side = (face & 1) == 0 ? 1.0 : -1.0;
+                float hi = C[axis] * side + E[axis];
+                if (hi <= 0.0) continue;
+                float lo = max(C[axis] * side - E[axis], 1e-12);
+                int x = (axis + 1) % 3, y = (axis + 2) % 3;
+                vec2 a = vec2(C[x] - E[x], C[y] - E[y]);
+                vec2 b = vec2(C[x] + E[x], C[y] + E[y]);
+                vec2 lower = max(min(a / lo, a / hi), vec2(-1.0));
+                vec2 upper = min(max(b / lo, b / hi), vec2(1.0));
+                if (any(greaterThan(lower, upper))) continue;
+                uvec4 rect = min(uvec4((vec4(lower, upper) * 0.5 + 0.5) * uShadowGrid.x),
+                                 uvec4(uShadowGrid.x - 1));
+
+                uvec2 tiles = (rect.zw - rect.xy) / TILE + 1u;
+                tasks += tiles.x * tiles.y;
+                rects[face] = rect.x | (rect.y << 8) | (rect.z << 16) | (rect.w << 24);
+            }
+        }
+        first = atomicAdd(projectionCount, tasks);
+    }
+    barrier();
+    if (lane == 0) {
+        volumeStart = atomicAdd(count, volumeCount);
+        // 阴影体池溢出时整帧改用射线查询，避免继续累加无用的投影任务
+        projectionStart = volumeStart < MAX_VOLUMES ? atomicAdd(dispatch2.x, projectionCount) : 0u;
+        uint end = projectionStart + projectionCount;
+        if (end > MAX_PROJECTIONS) atomicOr(dispatch2.w, 1u);
+        else atomicMax(groups, (end + PROJECTIONS_PER_GROUP - 1u) / PROJECTIONS_PER_GROUP);
+    }
+    barrier();
+    q += volumeStart;
+    first += projectionStart;
+    if (valid && q + uint(area) < MAX_VOLUMES && first + tasks <= MAX_PROJECTIONS) {
+        uint base = 3u * q;
+        uint material = uint(model) | (uint((box.flags.z >> k) & 1) << 31);
+        uint tag = uint(actor) | (uint(geometry.z) << 31);
+        int id = index * BOX_FACE_COUNT + k;
+        if (area) {
+            volumeRows[base+3u] = limits;
+            volumeRows[base+4u] = diagonal;
+            volumeRows[base+5u] = vec4(max(0.0,C.y-E.y),C.y,C.y+E.y,intBitsToFloat(inverted(box) ? -2 : job / BOX_FACE_COUNT));
+        }
+        if (solid) {
+            mat3 rows = transpose(inverse(axes));
+            for (uint i=0u; i<3u; ++i) volumeRows[base+i] = vec4(rows[i],-dot(rows[i],C));
+        } else {
+            // 面光把灯空间中的面原点和两条半轴写到同一槽位。面法线可能穿过灯面中心，不能除以 det。
+            volumeRows[base] = vec4(area ? C : n / det, uintBitsToFloat(tag));
+            volumeRows[base + 1u] = vec4(area ? U : cross(V, C) / det, intBitsToFloat(area && reversed ? ~id : id));
+            volumeRows[base + 2u] = vec4(area ? V : cross(C, U) / det, uintBitsToFloat(material));
+        }
+
+        for (int face = 0; face < (area ? 1 : SHADOW_CUBE_FACES); ++face) {
+            if (rects[face] == 0xffffffffu) continue;
+            uvec4 rect = (uvec4(rects[face]) >> uvec4(0,8,16,24)) & 255u;
+            uvec2 tiles = (rect.zw - rect.xy) / TILE + 1u;
+            uint jobs = tiles.x * tiles.y;
+            uint key = (q << LAYER_BITS) | uint(light * SHADOW_CUBE_FACES + face);
+            key |= uint(solid)<<31;
+            for (uint j = 0u; j < jobs; ++j) {
+                uvec2 low = rect.xy + TILE * uvec2(j % tiles.x, j / tiles.x);
+                uvec2 high = min(rect.zw, low + (TILE - 1u));
+                uint bounds = low.x | (low.y << 8) | (high.x << 16) | (high.y << 24);
+                projections[first + j] = uvec2(key, bounds);
+            }
+            first += jobs;
+        }
+    }
+}

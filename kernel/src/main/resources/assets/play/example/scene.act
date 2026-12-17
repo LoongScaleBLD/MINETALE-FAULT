@@ -1,0 +1,61 @@
+scene {
+    double cameraX
+    double cameraY
+    double cameraZ
+    vec3 cameraDirection
+    vec3 cameraRight
+    vec3 cameraForward
+    vec3 cameraUp
+
+    onStart {
+        setFogDensity(0.012)
+        setFogColor(vec3(0.78, 0.71, 0.90))
+        setAnisotropy(0.12)
+        setPerspective(true)
+        setFov(48.0)
+        setCameraPosition(vec3(0.0,-8.5,0.65))
+        cameraLookAt(vec3(0.0,0.0,0.0))
+        spawn("matte_white")
+        spawn("satin_white")
+        spawn("gloss_white")
+        spawn("brushed_silver")
+        spawn("polished_silver")
+        spawn("red_plastic")
+        spawn("green_gloss")
+        spawn("gold")
+        spawn("copper")
+        spawn("blue_mixed")
+        spawn("red_emissive")
+        spawn("cyan_emissive")
+        spawn("violet_hdr")
+        spawn("green_mixed")
+        spawn("warm_metal")
+        spawn("white_scan")
+        spawn("warm_scan")
+        spawn("blue_hdr")
+        spawn("magenta_hdr")
+    }
+    onStep {
+        cameraX = 0.0
+        cameraY = 0.0
+        cameraZ = 0.0
+        if (isKeyPressed("move_left")) { cameraX = cameraX - 1.0 }
+        if (isKeyPressed("move_right")) { cameraX = cameraX + 1.0 }
+        if (isKeyPressed("move_forward")) { cameraY = cameraY + 1.0 }
+        if (isKeyPressed("move_back")) { cameraY = cameraY - 1.0 }
+        if (isKeyPressed("move_up")) { cameraZ = cameraZ + 1.0 }
+        if (isKeyPressed("move_down")) { cameraZ = cameraZ - 1.0 }
+
+        if (cameraX != 0.0 || cameraY != 0.0 || cameraZ != 0.0) {
+            cameraDirection = normalize(vec3(cameraX, cameraY, cameraZ))
+            cameraRight = getCameraRight()
+            cameraForward = getCameraForward()
+            cameraUp = getCameraUp()
+            moveCamera(vec3(
+                (x(cameraRight) * x(cameraDirection) + x(cameraForward) * y(cameraDirection) + x(cameraUp) * z(cameraDirection)) * 0.08,
+                (y(cameraRight) * x(cameraDirection) + y(cameraForward) * y(cameraDirection) + y(cameraUp) * z(cameraDirection)) * 0.08,
+                (z(cameraRight) * x(cameraDirection) + z(cameraForward) * y(cameraDirection) + z(cameraUp) * z(cameraDirection)) * 0.08
+            ))
+        }
+    }
+}

@@ -1,0 +1,85 @@
+#version 450
+layout(push_constant) uniform Parameters { int uGridSize; };
+#include "radiosity_cells.glsl"
+#include "../data/light.glsl"
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+shared vec4 outgoing[6][64];
+
+// 沿光线每格检查一次覆盖率
+// 起点离开注入面一个格长，避免自遮挡
+float transmission(ivec3 cell, vec3 L, float distanceInCells) {
+    float visibility = 1.0;
+    float stride = 1.0 / max(abs(L.x), max(abs(L.y), abs(L.z)));
+    for (float t = 1.5 * stride; t < distanceInCells; t += stride) {
+        ivec3 p = ivec3(floor(vec3(cell) + 0.5 + L*t));
+        if (any(lessThan(p, ivec3(0))) || any(greaterThanEqual(p, ivec3(uGridSize)))) break;
+        visibility *= 1.0 - coverage(p, L);
+        if (visibility < 0.01) return 0.0;
+    }
+    return visibility;
+}
+
+void main() {
+    ivec3 cell = ivec3(gl_GlobalInvocationID);
+    int base = cellBase(cell);
+    bool occupied = false;
+    vec3 incoming[6];
+    for (int face = 0; face < 6; ++face) {
+        occupied = occupied || components[base + face*7 + 3] != 0u;
+        incoming[face] = vec3(0);
+    }
+    vec3 origin;
+    float spacing;
+    radiosityGrid(uGridSize, origin, spacing);
+    vec3 P = origin + (vec3(cell) + 0.5) * spacing;
+    for (int i = 0; occupied && i < lightCount; ++i) {
+        Light light = lights[i];
+        vec3 offset = light.positionRadius.xyz - P;
+        float flux = light.colorIntensity.w;
+        float footprint = spacing*spacing;
+        if (light.type == LIGHT_AREA) {
+            vec3 local = lightLocal(light,-offset);
+            vec4 rect;
+            if (!areaRect(light,local,rect)) continue;
+            offset += rotateLight(light.rotation,vec3(rect.x,0,rect.y));
+            float side = light.positionRadius.w;
+            if (light.slope == 0.0) {
+                flux *= 3.141593*local.y*local.y/(side*side);
+            } else {
+                float area = rect.z*rect.w;
+                flux *= light.gain*area/(side*side)*local.y/max(length(offset),1e-8);
+                footprint += area;
+            }
+        }
+        float d2 = dot(offset,offset);
+        if (d2 < 1e-10) continue;
+        vec3 L = offset * inversesqrt(d2);
+        if (flux <= 0.0) continue;
+        vec3 radiance = light.colorIntensity.rgb * (flux * transmission(cell, L, sqrt(d2)/spacing)
+                / (3.141593 * d2 + footprint));
+        for (int axis = 0; axis < 3; ++axis)
+            incoming[2*axis + int(L[axis] < 0.0)] += abs(L[axis]) * radiance;
+    }
+    int lane = int(gl_LocalInvocationIndex);
+    for (int face = 0; face < 6; ++face) {
+        int i = base + 7*face;
+        vec4 surfaceEnergy;
+        surfaceEnergy.a = float(components[i+3]) / FIXED_SCALE;
+        for (int c = 0; c < 3; ++c) {
+            float energy = float(components[i+c]) * incoming[face][c] + float(components[i+4+c]);
+            surfaceEnergy[c] = energy / FIXED_SCALE;
+        }
+        surfaceEnergy = clamp(surfaceEnergy / max(1.0, surfaceEnergy.a), 0.0, 65504.0);
+        outgoing[face][lane] = surfaceEnergy;
+        int dst = litBase(cell) + 2*face;
+        components[dst] = packHalf2x16(surfaceEnergy.rg);
+        components[dst+1] = packHalf2x16(surfaceEnergy.ba);
+    }
+    barrier();
+    if (lane < 24) {
+        int face = lane / 4, channel = lane % 4;
+        float sum = 0.0;
+        for (int k = 0; k < 64; ++k) sum += outgoing[face][k][channel];
+        components[coarseBase(ivec3(gl_WorkGroupID)) + lane] = floatBitsToUint(sum);
+    }
+}

@@ -1,14 +1,42 @@
-# IDE 本机配置
-/.idea/
+# Gradle
+**/.gradle/
+**/build/
 
-# Gradle 缓存与构建产物
-/.gradle/
-/build/
+# Minecraft development runs
+**/run/
+**/runs/
 
-# 本地运行目录
-/runs/
-
-# 本地归档与验证材料
+# Local temporary files
 /local/
 
-/repo/
+# Logs
+*.log
+
+
+### IntelliJ IDEA ###
+.idea/
+*.iws
+*.iml
+*.ipr
+out/
+!**/src/**/out/
+
+.run/
+
+### Eclipse ###
+.apt_generated
+.classpath
+.eclipse/
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+bin/
+!**/src/**/bin/
+
+### VS Code ###
+.vscode/
+
+### Mac OS ###
+.DS_Store

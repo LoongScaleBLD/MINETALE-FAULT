@@ -1,0 +1,23 @@
+{
+  "required": true,
+  "package": "cn.jehorstudio.minetale.mixin.dimension",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "ProfileGameListenerMixin",
+    "ProfilePacketMixin",
+    "ProfileConfigurationMixin",
+    "ProfileServerMixin",
+    "ProfilePlayerSaveMixin",
+    "ProfilePlayerListAccess",
+    "ProfileAdvancementsAccess"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  },
+  "client": [
+    "ProfilePauseMixin",
+    "ProfileLanMixin",
+    "ProfileClientAccess",
+    "ProfileLifecycleMixin"
+  ]
+}

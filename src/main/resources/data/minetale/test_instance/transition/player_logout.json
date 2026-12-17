@@ -1,7 +1,0 @@
-{
-  "environment": "minecraft:default",
-  "structure": "minecraft:empty",
-  "max_ticks": 1,
-  "type": "minecraft:function",
-  "function": "minetale:player_logout"
-}

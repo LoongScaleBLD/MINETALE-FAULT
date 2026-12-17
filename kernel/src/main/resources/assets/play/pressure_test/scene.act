@@ -1,0 +1,20 @@
+scene {
+    int clock
+    int nextSoul
+    int spawned
+
+    onStart {
+        setPerspective(true)
+        setFov(50.0)
+        setCameraPosition(vec3(0.0, -112.0, 12.0))
+        cameraLookAt(vec3(0.0, 0.0, -5.0))
+    }
+
+    onStep {
+        clock = (clock + 1) % 4096
+        if (spawned < 1048576) {
+            repeat(32768) { spawn("soul") }
+            spawned = spawned + 32768
+        }
+    }
+}
